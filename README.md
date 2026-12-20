@@ -1,0 +1,111 @@
+<p align="center"><img src="assets/icon-256.png" width="128" alt=""></p>
+
+# iBindle
+
+**Free, open-source backup for iCloud Drive on the Mac — including files that live only in the cloud.**
+
+Time Machine and most backup tools skip iCloud Drive files that macOS has offloaded
+("Optimize Mac Storage"). iBindle downloads them in small batches, backs them up and
+returns them to the cloud, so the backup is complete without filling your disk.
+
+- **Backup:** encrypted, deduplicated snapshots in the standard [restic](https://restic.net)
+  format, so they can always be restored with restic itself. Resumable: a multi-day first backup
+  survives sleep, reboots and network drops.
+- **Mirror:** a plain copy you can browse in Finder, one-way from iCloud. Files deleted or
+  replaced in iCloud go to a dated archive folder instead of disappearing.
+- **Storage:** external disk, NAS / SMB share, SFTP, S3-compatible (AWS, Backblaze B2,
+  Cloudflare R2, Wasabi, MinIO…), WebDAV, restic REST server.
+- Native menu bar app written in Rust (`objc2`), plus a command-line tool.
+
+Interface language: Russian for now. License: GPL-3.0-or-later.
+
+iCloud and iCloud Drive are trademarks of Apple Inc., registered in the U.S. and other countries.
+iBindle is an independent project and is not affiliated with or endorsed by Apple.
+
+---
+
+## По-русски
+
+Бесплатная программа с открытым кодом для бэкапа iCloud Drive на Mac, включая файлы,
+которые хранятся только в облаке.
+
+### Два режима
+
+**Бэкап (снапшоты).** Формат restic, шифрование, история версий. Идёт пачками,
+переживает любые прерывания и продолжает с места остановки. Облачные файлы скачиваются
+пачками и выгружаются обратно в фоне.
+
+**Зеркало.** Обычная копия файлов в папке, видна в Finder. Строго в одну сторону:
+iCloud → копия. Что делать с файлами, удалёнными или перезаписанными в iCloud, пользователь
+**обязан выбрать явно** при первом использовании папки:
+- архив на N дней: файлы уходят в `_Архив/<дата>/` и удаляются через N дней;
+- хранить всегда: то же, без очистки;
+- удалять сразу: только с дополнительным подтверждением.
+
+Перед копированием программа проверяет ограничения файловой системы цели (FAT32, exFAT,
+SMB: имена, размер файлов больше 4 ГБ, совпадение имён без учёта регистра) и пропускает
+то, что цель не может хранить, заранее сообщив об этом.
+
+### Приложение
+
+Значок ☁︎ в строке меню: статус, процент, оставшееся время, запуск и остановка бэкапа
+и зеркала, восстановление (снапшот целиком, папка или отдельный файл, в новую папку),
+окно настроек (что защищать, хранилище, зеркало и его политика), журнал.
+Пароли и ключи хранятся в Связке ключей.
+
+### Утилита `ibindle`
+
+```sh
+ibindle init     --repo /Volumes/Disk/backup
+ibindle backup   --repo /Volumes/Disk/backup
+ibindle snapshots --repo /Volumes/Disk/backup
+ibindle restore  --repo /Volumes/Disk/backup ~/Restored --path "Документы/Отчёт.pdf"
+ibindle mirror   --dest /Volumes/Flash/iCloud --deleted archive --archive-days 30
+```
+
+Пароль бэкапа берётся из `IBINDLE_PASSWORD` или `--password-file`.
+
+| Хранилище | `--repo` | Опции `-o` |
+|---|---|---|
+| Папка, внешний диск, SMB | `/Volumes/Disk/backup` | — |
+| SFTP | `opendal:sftp` | `endpoint=host:22`, `user`, `key=~/.ssh/id_ed25519`, `root` |
+| S3 и совместимые | `opendal:s3` | `bucket`, `region`, `endpoint`, `access_key_id`, `secret_access_key`, `root` |
+| WebDAV | `opendal:webdav` | `endpoint`, `username`, `password`, `root` |
+| restic rest-server | `rest:https://user:pass@host:8000/` | — |
+
+### Сборка
+
+```sh
+sh make-app.sh
+```
+
+Нужен Rust 1.91 или новее и Command Line Tools. Получится `target/iBindle.app`
+и `target/release/ibindle`. Подписанный и нотаризованный релиз — см. [RELEASING.md](RELEASING.md).
+
+**Подпись для разработки.** По умолчанию сборка подписывается «на лету» (ad-hoc), и после
+каждой пересборки macOS заново спрашивает доступ к паролям в Связке ключей. Чтобы этого
+не было, создайте один раз самоподписанный сертификат: «Связка ключей» → меню
+«Связка ключей» → «Ассистент сертификации» → «Создать сертификат…», имя
+`iBindle Dev`, тип удостоверения «Самоподписанный корневой», тип сертификата
+«Подпись кода». Затем собирайте так:
+
+```sh
+SIGN_IDENTITY="iBindle Dev" sh make-app.sh
+```
+
+### Устройство
+
+| Папка | Что это |
+|---|---|
+| `crates/core` | Библиотека: iCloud, бэкап (поверх `rustic_core`), зеркало, хранилища |
+| `crates/cli` | Утилита `ibindle` |
+| `crates/app` | Приложение в строке меню (`objc2-app-kit`) |
+| `crates/core/tests` | Сквозные тесты на «фейковом iCloud», идут в CI на macOS и Linux |
+
+Принятые решения и их причины — в [DECISIONS.md](DECISIONS.md).
+
+### Статус
+
+Ранняя версия. Проверено на реальном iCloud (скачивание, выгрузка, бэкап пачками, зеркало,
+приложение) и на тестовом окружении (прерывания, `kill -9`, официальный restic
+`check --read-data`, хранилища WebDAV и S3). SFTP пока не проверен.

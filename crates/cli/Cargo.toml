@@ -1,0 +1,19 @@
+[package]
+name = "ibindle-cli"
+description = "iBindle command-line tool"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ibindle"
+path = "src/main.rs"
+
+[dependencies]
+ibindle-core.workspace = true
+anyhow.workspace = true
+libc.workspace = true
+clap = { version = "4", features = ["derive", "env"] }
+ctrlc = "3"
+env_logger = { version = "0.11", default-features = false, features = ["humantime"] }
