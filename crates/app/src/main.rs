@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! iBindle: menu bar app for macOS.
+//! iBindle: backup app for macOS (main window + menu bar icon).
 
 #[cfg(target_os = "macos")]
 mod restore;
@@ -9,6 +9,8 @@ mod settings;
 mod state;
 #[cfg(target_os = "macos")]
 mod ui;
+#[cfg(target_os = "macos")]
+mod window;
 
 #[cfg(target_os = "macos")]
 fn main() {

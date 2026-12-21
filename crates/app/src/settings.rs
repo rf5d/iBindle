@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The Settings window: what to protect, where backups go (folder, SFTP, S3,
-//! WebDAV, REST) and the mirror folder with its deleted-files policy.
+//! The "Настройки" tab of a job: its name, what to protect, and either where
+//! snapshots go (folder, SFTP, S3, WebDAV, REST) or the mirror folder with its
+//! deleted-files policy.
 //!
 //! Built in code with stack views; rows for other storage kinds are hidden
 //! (hidden views in an NSStackView take no space).
@@ -14,14 +15,13 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{MainThreadOnly, Message, sel};
 use objc2_app_kit::{
-    NSBackingStoreType, NSButton, NSColor, NSFont, NSLayoutAttribute,
-    NSLayoutConstraintOrientation, NSLineBreakMode, NSPopUpButton, NSSecureTextField, NSStackView,
-    NSStackViewDistribution, NSTextField, NSUserInterfaceLayoutOrientation, NSView, NSWindow,
-    NSWindowStyleMask,
+    NSButton, NSColor, NSFont, NSLayoutAttribute, NSLayoutConstraintOrientation, NSLineBreakMode,
+    NSPopUpButton, NSSecureTextField, NSStackView, NSTextField, NSUserInterfaceLayoutOrientation,
+    NSView,
 };
 use objc2_foundation::{MainThreadMarker, NSEdgeInsets, NSPoint, NSRect, NSSize, NSString};
 
-use crate::state::{AppConfig, load_secrets};
+use crate::state::{JobCfg, JobKind, load_secrets};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -187,7 +187,12 @@ const FIELDS: &[FieldDef] = &[
 ];
 
 pub struct SettingsUi {
-    pub window: Retained<NSWindow>,
+    pub view: Retained<NSView>,
+    name: Retained<NSTextField>,
+    kind_label: Retained<NSTextField>,
+    /// Views shown only for snapshot jobs / only for mirror jobs.
+    snapshot_views: Vec<Retained<NSView>>,
+    mirror_views: Vec<Retained<NSView>>,
     source_label: Retained<NSTextField>,
     kind: Retained<NSPopUpButton>,
     rows: Vec<(Retained<NSView>, Retained<NSTextField>)>,
@@ -196,6 +201,10 @@ pub struct SettingsUi {
     backup_note: Retained<NSTextField>,
     mirror_label: Retained<NSTextField>,
     policy_label: Retained<NSTextField>,
+    save: Retained<NSButton>,
+    saved_note: Retained<NSTextField>,
+    /// The job name as last put into the name field.
+    loaded_name: std::cell::RefCell<String>,
 }
 
 fn label(mtm: MainThreadMarker, text: &str) -> Retained<NSTextField> {
@@ -218,7 +227,7 @@ fn path_label(mtm: MainThreadMarker) -> Retained<NSTextField> {
 }
 
 /// "iCloud Drive › Папка" for iCloud paths, "~/…" for the home folder.
-fn friendly_path(p: &Path) -> String {
+pub fn friendly_path(p: &Path) -> String {
     if let Ok(root) = ibindle_core::util::default_icloud_root()
         && let Ok(rel) = p.strip_prefix(&root)
     {
@@ -307,6 +316,33 @@ fn fixed_width(v: &NSView, w: f64) {
 }
 
 pub fn build(mtm: MainThreadMarker, target: &AnyObject) -> SettingsUi {
+    // --- name and type
+    let name = NSTextField::initWithFrame(
+        NSTextField::alloc(mtm),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(300.0, 24.0)),
+    );
+    fixed_width(&name, 300.0);
+    name.setPlaceholderString(Some(&NSString::from_str("Например: Документы → NAS")));
+    // Enter (or leaving the field) saves the name.
+    // SAFETY: the delegate implements settingsRename:.
+    unsafe {
+        name.setTarget(Some(target));
+        name.setAction(Some(sel!(settingsRename:)));
+    }
+    let name_row = stack(
+        mtm,
+        false,
+        &[&fixed(label(mtm, "Название"), LABEL_W), &name],
+        8.0,
+    );
+    let kind_label = label(mtm, "");
+    let kind_title_row = stack(
+        mtm,
+        false,
+        &[&fixed(label(mtm, "Тип"), LABEL_W), &kind_label],
+        8.0,
+    );
+
     // --- what to protect
     let source_label = path_label(mtm);
     let source_row = stack(
@@ -343,10 +379,7 @@ pub fn build(mtm: MainThreadMarker, target: &AnyObject) -> SettingsUi {
     let kind_row = stack(
         mtm,
         false,
-        &[
-            &fixed(label(mtm, "Где будем хранить бэкап"), LABEL_W),
-            &kind,
-        ],
+        &[&fixed(label(mtm, "Тип хранилища"), LABEL_W), &kind],
         8.0,
     );
 
@@ -420,79 +453,64 @@ pub fn build(mtm: MainThreadMarker, target: &AnyObject) -> SettingsUi {
         8.0,
     );
 
-    // "Done": blue, with a check mark, pinned to the right edge.
-    let done = button(mtm, "Готово", target, sel!(settingsClose:));
-    // The window's default button: macOS draws it blue and it answers Enter.
-    done.setKeyEquivalent(&NSString::from_str("\r"));
-    crate::restore::add_icon(&done, "checkmark.circle");
-    let spacer = NSView::new(mtm);
-    spacer.setContentHuggingPriority_forOrientation(1.0, NSLayoutConstraintOrientation::Horizontal);
+    // "Save": the default (blue) button, Enter presses it. Disabled while
+    // nothing needs saving; folder choices are saved right away.
+    let save = button(mtm, "Сохранить", target, sel!(settingsSave:));
+    crate::restore::add_icon(&save, "checkmark");
+    save.setKeyEquivalent(&NSString::from_str("\r"));
+    let saved_note = label(mtm, "");
+    saved_note.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    saved_note.setFont(Some(&NSFont::systemFontOfSize(11.0)));
     let bottom = stack(
         mtm,
         false,
         &[
+            &save,
+            &saved_note,
             &button(mtm, "Файл настроек…", target, sel!(openSettingsFile:)),
-            &spacer,
-            &done,
         ],
-        8.0,
+        12.0,
     );
 
+    let snapshot_head = v(&heading(mtm, "Где будем хранить бэкап"));
+    let mut snapshot_views: Vec<Retained<NSView>> = vec![snapshot_head, v(&kind_row)];
+    snapshot_views.extend(row_views);
+    snapshot_views.push(v(&connect_row));
+    snapshot_views.push(v(&backup_note));
+    let mirror_views: Vec<Retained<NSView>> = vec![
+        v(&heading(mtm, "Куда будем копировать")),
+        v(&mirror_row),
+        v(&policy_row),
+    ];
+
     let mut all: Vec<Retained<NSView>> = vec![
+        v(&name_row),
+        v(&kind_title_row),
         v(&heading(mtm, "Что бэкапим")),
         v(&source_row),
         v(&note(
             mtm,
             "Можно выбрать одну папку внутри iCloud Drive, если весь он не нужен.",
         )),
-        v(&heading(
-            mtm,
-            "Настройки бэкапа (снапшоты, шифрование, история версий)",
-        )),
-        v(&kind_row),
     ];
-    all.extend(row_views);
-    all.push(v(&connect_row));
-    all.push(v(&backup_note));
-    all.push(v(&heading(
-        mtm,
-        "Зеркало (обычная копия файлов, видна в Finder)",
-    )));
-    all.push(v(&mirror_row));
-    all.push(v(&policy_row));
+    all.extend(snapshot_views.iter().cloned());
+    all.extend(mirror_views.iter().cloned());
     all.push(v(&bottom));
     let refs: Vec<&NSView> = all.iter().map(|v| &**v).collect();
     let content = stack(mtm, true, &refs, 10.0);
     content.setEdgeInsets(NSEdgeInsets {
-        top: 20.0,
-        left: 20.0,
-        bottom: 20.0,
-        right: 20.0,
+        top: 16.0,
+        left: 16.0,
+        bottom: 16.0,
+        right: 16.0,
     });
-    content.setDistribution(NSStackViewDistribution::Fill);
-    // The bottom row spans the full width so "Done" sits at the right edge.
-    bottom
-        .widthAnchor()
-        .constraintEqualToAnchor_constant(&content.widthAnchor(), -40.0)
-        .setActive(true);
-
-    // SAFETY: we keep the window alive ourselves (released-when-closed is off).
-    let window = unsafe {
-        NSWindow::initWithContentRect_styleMask_backing_defer(
-            NSWindow::alloc(mtm),
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(600.0, 560.0)),
-            NSWindowStyleMask::Titled | NSWindowStyleMask::Closable,
-            NSBackingStoreType::Buffered,
-            false,
-        )
-    };
-    // SAFETY: the window is owned by the delegate's ivars for the app's lifetime.
-    unsafe { window.setReleasedWhenClosed(false) };
-    window.setTitle(&NSString::from_str("Настройки iBindle"));
-    window.setContentView(Some(&content));
 
     SettingsUi {
-        window,
+        view: Retained::into_super(content),
+        name,
+        kind_label,
+        snapshot_views,
+        mirror_views,
         source_label,
         kind,
         rows,
@@ -501,6 +519,9 @@ pub fn build(mtm: MainThreadMarker, target: &AnyObject) -> SettingsUi {
         backup_note,
         mirror_label,
         policy_label,
+        save,
+        saved_note,
+        loaded_name: Default::default(),
     }
 }
 
@@ -542,17 +563,6 @@ impl SettingsUi {
              спросит пароль и создаст новый бэкап или откроет существующий. Пароли и ключи \
              хранятся в Связке ключей этого Mac."
         }));
-        self.fit();
-    }
-
-    /// Grows or shrinks the window to fit what is shown.
-    fn fit(&self) {
-        if let Some(content) = self.window.contentView() {
-            content.layoutSubtreeIfNeeded();
-            let size = content.fittingSize();
-            self.window
-                .setContentSize(NSSize::new(size.width.max(700.0), size.height));
-        }
     }
 
     pub fn set_backup_folder(&self, p: &Path) {
@@ -567,30 +577,77 @@ impl SettingsUi {
         self.backup_status.setStringValue(&NSString::from_str(text));
     }
 
-    /// Fills every section from the saved configuration (when the window opens).
-    pub fn fill(&self, cfg: &AppConfig) {
-        self.fill_source(cfg);
-        self.fill_backup(cfg);
-        self.fill_mirror(cfg);
+    /// Fills every section from the job (when it is selected).
+    pub fn fill(&self, job: &JobCfg) {
+        self.name.setStringValue(&NSString::from_str(&job.name));
+        *self.loaded_name.borrow_mut() = job.name.clone();
+        self.kind_label
+            .setStringValue(&NSString::from_str(job.kind_text()));
+        for v in &self.snapshot_views {
+            v.setHidden(job.kind != JobKind::Snapshots);
+        }
+        for v in &self.mirror_views {
+            v.setHidden(job.kind != JobKind::Mirror);
+        }
+        self.fill_source(job);
+        if job.kind == JobKind::Snapshots {
+            self.fill_backup(job);
+        } else {
+            self.fill_mirror(job);
+        }
     }
 
-    pub fn fill_source(&self, cfg: &AppConfig) {
+    /// Shows a name changed elsewhere (the job list, the pencil on the
+    /// Overview tab), unless the user has typed another one here.
+    pub fn sync_name(&self, name: &str) {
+        let loaded = self.loaded_name.borrow().clone();
+        if name != loaded && self.typed_name() == loaded {
+            self.name.setStringValue(&NSString::from_str(name));
+            *self.loaded_name.borrow_mut() = name.to_string();
+        }
+    }
+
+    pub fn mark_name_saved(&self, name: &str) {
+        *self.loaded_name.borrow_mut() = name.to_string();
+    }
+
+    /// Enables "Save" when something typed is not saved yet.
+    pub fn set_dirty(&self, dirty: bool) {
+        self.save.setEnabled(dirty);
+        self.saved_note
+            .setStringValue(&NSString::from_str(if dirty {
+                "Есть несохранённые изменения"
+            } else {
+                "Все изменения сохранены"
+            }));
+    }
+
+    /// True if the name field or the storage form differ from the saved job.
+    pub fn is_dirty(&self, job: &JobCfg) -> bool {
+        let name = self.typed_name();
+        (!name.is_empty() && name != job.name) || self.backup_unsaved(job)
+    }
+
+    pub fn typed_name(&self) -> String {
+        self.name.stringValue().to_string().trim().to_string()
+    }
+
+    pub fn fill_source(&self, job: &JobCfg) {
         set_path(
             &self.source_label,
-            cfg.source.as_deref(),
+            job.source.as_deref(),
             "Весь iCloud Drive",
         );
-        self.fit();
     }
 
-    /// Replaces the backup form with the saved storage. Only call this when the
-    /// window opens or right after "Connect": it discards unsaved typing.
-    pub fn fill_backup(&self, cfg: &AppConfig) {
-        let spec = cfg.backup.as_ref().map(load_secrets).unwrap_or_default();
+    /// Replaces the storage form with the saved storage. Only call this when
+    /// the job is selected or right after "Connect": it discards unsaved typing.
+    pub fn fill_backup(&self, job: &JobCfg) {
+        let spec = job.repo.as_ref().map(load_secrets).unwrap_or_default();
         let kind = Kind::of(&spec);
         self.kind.selectItemAtIndex(kind as isize);
         for (f, (_, input)) in FIELDS.iter().zip(&self.rows) {
-            let v = if f.kind != kind || cfg.backup.is_none() {
+            let v = if f.kind != kind || job.repo.is_none() {
                 String::new()
             } else {
                 match f.key {
@@ -601,16 +658,23 @@ impl SettingsUi {
             };
             input.setStringValue(&NSString::from_str(&v));
         }
-        self.set_status(if cfg.backup.is_some() {
+        self.set_status(if job.repo.is_some() {
             "Подключено."
         } else {
             "Не настроено."
         });
         self.apply_kind();
+        // apply_kind shows the rows of the selected storage kind: hide them
+        // again if this is not a snapshot job.
+        if job.kind != JobKind::Snapshots {
+            for v in &self.snapshot_views {
+                v.setHidden(true);
+            }
+        }
     }
 
-    pub fn fill_mirror(&self, cfg: &AppConfig) {
-        match &cfg.mirror {
+    pub fn fill_mirror(&self, job: &JobCfg) {
+        match &job.mirror {
             Some(dest) => {
                 set_path(&self.mirror_label, Some(dest), "");
                 let policy = match mirror::load_settings(dest) {
@@ -626,7 +690,6 @@ impl SettingsUi {
                 self.policy_label.setStringValue(&NSString::from_str(""));
             }
         }
-        self.fit();
     }
 
     /// The form as typed, without validation.
@@ -656,23 +719,19 @@ impl SettingsUi {
         spec
     }
 
-    /// True if the backup form holds something that was not connected (saved).
-    pub fn backup_unsaved(&self, cfg: &AppConfig) -> bool {
+    /// True if the storage form holds something that was not connected (saved).
+    pub fn backup_unsaved(&self, job: &JobCfg) -> bool {
+        if job.kind != JobKind::Snapshots {
+            return false;
+        }
         let form = self.form_spec();
-        match &cfg.backup {
+        match &job.repo {
             Some(saved) => form != load_secrets(saved),
             None => {
                 !(form.location.is_empty()
                     || form.location.starts_with("opendal:") && form.options.is_empty())
             }
         }
-    }
-
-    /// The local folder typed in the backup form, if that storage kind is selected.
-    pub fn typed_backup_folder(&self) -> Option<std::path::PathBuf> {
-        let spec = self.form_spec();
-        (self.current_kind() == Kind::Folder && !spec.location.is_empty())
-            .then(|| std::path::PathBuf::from(spec.location))
     }
 
     /// The storage location described by the form (with secrets).

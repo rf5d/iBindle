@@ -669,8 +669,10 @@ pub fn run_mirror(
         Phase::Finishing,
         "Returning downloaded files to iCloud",
     ));
-    let evict_failures = evictor.finish();
-    write_journal(&cfg.journal, &[])?;
+    let not_evicted = evictor.finish();
+    let evict_failures = not_evicted.len();
+    // Files still downloaded stay in the journal: the next run evicts them.
+    write_journal(&cfg.journal, &not_evicted)?;
     let _ = save_last_run(
         &dest,
         &LastRun {

@@ -5,7 +5,6 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,6 +15,15 @@ use crate::report::{Cancel, Reporter};
 /// Files at least this big are downloaded at most `MAX_BIG_IN_FLIGHT` at a time.
 pub const BIG_FILE: u64 = 32 * 1024 * 1024;
 pub const MAX_BIG_IN_FLIGHT: usize = 2;
+/// The download timeout grows with the file size, assuming at worst this
+/// speed (bytes/s): iCloud gives no progress for a single file, so a fixed
+/// limit would make big videos time out every time.
+pub const MIN_RATE: f64 = 512.0 * 1024.0;
+
+/// How long to wait for one file: the base timeout plus its size at MIN_RATE.
+pub fn download_limit(base: Duration, size: u64) -> Duration {
+    base + Duration::from_secs_f64(size as f64 / MIN_RATE)
+}
 
 /// What `download_each` reports back.
 pub enum DlEvent<'a> {
@@ -73,8 +81,11 @@ pub fn download_each(
             let result = match cloud.poll(path) {
                 Poll::Done => Some(Ok(started.elapsed())),
                 Poll::Failed(e) => Some(Err(e)),
-                Poll::Pending if started.elapsed() > timeout => {
-                    Some(Err(format!("timed out after {}s", timeout.as_secs())))
+                Poll::Pending if started.elapsed() > download_limit(timeout, *size) => {
+                    Some(Err(format!(
+                        "timed out after {}s",
+                        download_limit(timeout, *size).as_secs()
+                    )))
                 }
                 Poll::Pending => None,
             };
@@ -96,32 +107,33 @@ pub struct Evictor {
     tx: Option<mpsc::Sender<PathBuf>>,
     workers: Vec<thread::JoinHandle<()>>,
     queued: Arc<Mutex<HashSet<PathBuf>>>,
-    failures: Arc<AtomicU64>,
+    failed: Arc<Mutex<Vec<PathBuf>>>,
+    cloud: Arc<dyn Cloud>,
+    reporter: Arc<dyn Reporter>,
 }
+
+/// After the run, files that could not be evicted get one more try after
+/// this pause (usually something like Spotlight or Quick Look had them open).
+const EVICT_RETRY_PAUSE: Duration = Duration::from_secs(20);
 
 impl Evictor {
     pub fn new(cloud: Arc<dyn Cloud>, workers: usize, reporter: Arc<dyn Reporter>) -> Self {
         let (tx, rx) = mpsc::channel::<PathBuf>();
         let rx = Arc::new(Mutex::new(rx));
         let queued = Arc::new(Mutex::new(HashSet::new()));
-        let failures = Arc::new(AtomicU64::new(0));
+        let failed = Arc::new(Mutex::new(Vec::new()));
         let workers = (0..workers.max(1))
             .map(|_| {
-                let (rx, cloud, queued, failures, reporter) = (
-                    rx.clone(),
-                    cloud.clone(),
-                    queued.clone(),
-                    failures.clone(),
-                    reporter.clone(),
-                );
+                let (rx, cloud, queued, failed) =
+                    (rx.clone(), cloud.clone(), queued.clone(), failed.clone());
                 thread::spawn(move || {
                     loop {
                         let next = rx.lock().unwrap().recv();
                         let Ok(p) = next else { break };
                         let needs = matches!(cloud.is_dataless_path(&p), Ok(false));
-                        if needs && let Err(e) = cloud.evict_with_retry(&p) {
-                            failures.fetch_add(1, Ordering::Relaxed);
-                            reporter.line(&format!("  could not evict {}: {e:#}", p.display()));
+                        if needs && cloud.evict_with_retry(&p).is_err() {
+                            // Retried once more in finish(); reported there.
+                            failed.lock().unwrap().push(p.clone());
                         }
                         queued.lock().unwrap().remove(&p);
                     }
@@ -132,7 +144,9 @@ impl Evictor {
             tx: Some(tx),
             workers,
             queued,
-            failures,
+            failed,
+            cloud,
+            reporter,
         }
     }
 
@@ -150,13 +164,42 @@ impl Evictor {
         v
     }
 
-    /// Waits for all queued evictions; returns the number of failures.
-    pub fn finish(mut self) -> u64 {
+    /// Waits for all queued evictions, retries the failed ones once more
+    /// after a pause, and returns the files that still stay downloaded (the
+    /// caller keeps them in its journal, so the next run tries again).
+    pub fn finish(mut self) -> Vec<PathBuf> {
         drop(self.tx.take());
         for w in self.workers.drain(..) {
             let _ = w.join();
         }
-        self.failures.load(Ordering::Relaxed)
+        let failed = std::mem::take(&mut *self.failed.lock().unwrap());
+        if failed.is_empty() {
+            return failed;
+        }
+        self.reporter.line(&format!(
+            "{} files could not be returned to iCloud yet (\"couldn't be locked\": another app has them open); retrying in {}s…",
+            failed.len(),
+            EVICT_RETRY_PAUSE.as_secs()
+        ));
+        thread::sleep(EVICT_RETRY_PAUSE);
+        let still: Vec<PathBuf> = failed
+            .into_iter()
+            .filter(|p| {
+                matches!(self.cloud.is_dataless_path(p), Ok(false))
+                    && self.cloud.evict_with_retry(p).is_err()
+            })
+            .collect();
+        for p in still.iter().take(20) {
+            self.reporter
+                .line(&format!("  still downloaded: {}", p.display()));
+        }
+        if !still.is_empty() {
+            self.reporter.line(&format!(
+                "{} files stay downloaded for now; the next run returns them to iCloud.",
+                still.len()
+            ));
+        }
+        still
     }
 }
 

@@ -17,19 +17,113 @@ pub const KEYCHAIN_SERVICE: &str = "iBindle";
 /// Keychain service used before the project was renamed.
 const LEGACY_KEYCHAIN_SERVICE: &str = "iCloud Backpack";
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct AppConfig {
-    /// Where snapshots go. For S3/SFTP/WebDAV edit this file by hand:
-    /// {"backup": {"location": "opendal:s3", "options": {"bucket": "...", ...}}}
-    #[serde(default)]
-    pub backup: Option<RepoSpec>,
-    /// Folder that receives the mirror.
-    #[serde(default)]
-    pub mirror: Option<PathBuf>,
-    /// What to back up / mirror. Default: all of iCloud Drive. Set to a
-    /// subfolder to protect only part of it.
+/// What a job does with its source folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JobKind {
+    /// Encrypted, versioned snapshots (restic repository).
+    Snapshots,
+    /// Plain one-way copy of the files.
+    Mirror,
+}
+
+/// One configured job: a source folder and where it goes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct JobCfg {
+    /// Stable id (history and the UI refer to jobs by it).
+    pub id: String,
+    pub name: String,
+    pub kind: JobKind,
+    /// What to protect. None: all of iCloud Drive.
     #[serde(default)]
     pub source: Option<PathBuf>,
+    /// Snapshots: the storage, without secrets (those are in the Keychain).
+    #[serde(default)]
+    pub repo: Option<RepoSpec>,
+    /// Mirror: the destination folder.
+    #[serde(default)]
+    pub mirror: Option<PathBuf>,
+}
+
+impl JobCfg {
+    pub fn new(kind: JobKind, name: &str) -> JobCfg {
+        JobCfg {
+            id: new_id(),
+            name: name.to_string(),
+            kind,
+            source: None,
+            repo: None,
+            mirror: None,
+        }
+    }
+
+    pub fn source_root(&self) -> Result<PathBuf> {
+        source_root_of(self.source.as_deref())
+    }
+
+    /// True once the destination is set.
+    pub fn configured(&self) -> bool {
+        match self.kind {
+            JobKind::Snapshots => self.repo.is_some(),
+            JobKind::Mirror => self.mirror.is_some(),
+        }
+    }
+
+    /// The destination as a local folder, if it is one.
+    pub fn local_dest(&self) -> Option<PathBuf> {
+        match self.kind {
+            JobKind::Snapshots => self
+                .repo
+                .as_ref()
+                .filter(|r| !r.location.contains(':'))
+                .map(|r| PathBuf::from(&r.location)),
+            JobKind::Mirror => self.mirror.clone(),
+        }
+    }
+
+    /// Identifies the destination, local or remote (for "same place" checks).
+    pub fn dest_key(&self) -> Option<String> {
+        match self.kind {
+            JobKind::Snapshots => self.repo.as_ref().map(spec_key),
+            JobKind::Mirror => self.mirror.as_ref().map(|p| p.display().to_string()),
+        }
+    }
+
+    pub fn kind_text(&self) -> &'static str {
+        match self.kind {
+            JobKind::Snapshots => "Снапшоты (шифрование, история версий)",
+            JobKind::Mirror => "Зеркало (обычная копия файлов)",
+        }
+    }
+}
+
+fn new_id() -> String {
+    let n = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("j{n:x}")
+}
+
+fn source_root_of(source: Option<&std::path::Path>) -> Result<PathBuf> {
+    let p = match source {
+        Some(p) => p.to_path_buf(),
+        None => ibindle_core::util::default_icloud_root()?,
+    };
+    p.canonicalize()
+        .with_context(|| format!("folder to protect: {}", p.display()))
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AppConfig {
+    #[serde(default)]
+    pub jobs: Vec<JobCfg>,
+    // Before jobs existed (v0.3): one backup and one mirror of one source.
+    // Read once and turned into jobs; never written back.
+    #[serde(default, skip_serializing)]
+    backup: Option<RepoSpec>,
+    #[serde(default, skip_serializing)]
+    mirror: Option<PathBuf>,
+    #[serde(default, skip_serializing)]
+    source: Option<PathBuf>,
 }
 
 pub fn config_path() -> Result<PathBuf> {
@@ -41,22 +135,46 @@ pub fn log_path() -> Result<PathBuf> {
 }
 
 impl AppConfig {
-    pub fn source_root(&self) -> Result<PathBuf> {
-        let p = match &self.source {
-            Some(p) => p.clone(),
-            None => ibindle_core::util::default_icloud_root()?,
-        };
-        p.canonicalize()
-            .with_context(|| format!("folder to protect: {}", p.display()))
-    }
-
     pub fn load() -> Result<Self> {
         let p = config_path()?;
-        match fs::read_to_string(&p) {
-            Ok(s) => serde_json::from_str(&s).with_context(|| format!("parse {}", p.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e).with_context(|| format!("read {}", p.display())),
+        let mut cfg: AppConfig = match fs::read_to_string(&p) {
+            Ok(s) => serde_json::from_str(&s).with_context(|| format!("parse {}", p.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
+        };
+        if cfg.migrate_legacy() {
+            cfg.save()?;
         }
+        Ok(cfg)
+    }
+
+    /// Turns a v0.3 config (one backup + one mirror) into jobs. Returns true
+    /// if anything changed.
+    fn migrate_legacy(&mut self) -> bool {
+        if !self.jobs.is_empty() || (self.backup.is_none() && self.mirror.is_none()) {
+            return false;
+        }
+        let mut backup_id = None;
+        let mut mirror_id = None;
+        if let Some(repo) = self.backup.take() {
+            let mut j = JobCfg::new(JobKind::Snapshots, "Бэкап");
+            j.source = self.source.clone();
+            j.repo = Some(repo);
+            backup_id = Some(j.id.clone());
+            self.jobs.push(j);
+        }
+        if let Some(dest) = self.mirror.take() {
+            let mut j = JobCfg::new(JobKind::Mirror, "Зеркало");
+            // Distinct id even when created in the same nanosecond as the backup.
+            j.id.push('m');
+            j.source = self.source.clone();
+            j.mirror = Some(dest);
+            mirror_id = Some(j.id.clone());
+            self.jobs.push(j);
+        }
+        self.source = None;
+        History::migrate_legacy(backup_id.as_deref(), mirror_id.as_deref());
+        true
     }
 
     pub fn save(&self) -> Result<()> {
@@ -64,6 +182,14 @@ impl AppConfig {
         fs::create_dir_all(p.parent().unwrap())?;
         fs::write(&p, serde_json::to_string_pretty(self)?)?;
         Ok(())
+    }
+
+    pub fn job(&self, id: &str) -> Option<&JobCfg> {
+        self.jobs.iter().find(|j| j.id == id)
+    }
+
+    pub fn job_mut(&mut self, id: &str) -> Option<&mut JobCfg> {
+        self.jobs.iter_mut().find(|j| j.id == id)
     }
 }
 
@@ -158,8 +284,9 @@ pub fn load_secrets(bare: &RepoSpec) -> RepoSpec {
     full
 }
 
+/// What the worker thread is doing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Job {
+pub enum Activity {
     Backup,
     Mirror,
     Restore,
@@ -167,12 +294,25 @@ pub enum Job {
 
 #[derive(Default)]
 pub struct Status {
-    pub running: Option<Job>,
+    /// The running activity and, for backup/mirror, the job's id.
+    pub running: Option<(Activity, Option<String>)>,
+    /// Jobs waiting to run, in order.
+    pub queue: std::collections::VecDeque<String>,
     pub progress: Option<Progress>,
     pub last_line: String,
     pub stop_requests: u8,
     /// Set by a finished restore: the UI shows it in Finder.
     pub reveal: Option<PathBuf>,
+}
+
+impl Status {
+    pub fn running_job(&self) -> Option<&str> {
+        self.running.as_ref().and_then(|(_, id)| id.as_deref())
+    }
+
+    pub fn is_busy(&self, job: &str) -> bool {
+        self.running_job() == Some(job) || self.queue.iter().any(|q| q == job)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -181,7 +321,7 @@ pub struct Shared {
     pub cancel: Cancel,
 }
 
-/// The outcome of the last backup / mirror run started from the app
+/// The outcome of a job's last run started from the app
 /// (kept across launches in history.json).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RunRecord {
@@ -192,10 +332,14 @@ pub struct RunRecord {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct History {
+    /// Last run of each job, by job id.
     #[serde(default)]
-    pub backup: Option<RunRecord>,
-    #[serde(default)]
-    pub mirror: Option<RunRecord>,
+    pub jobs: HashMap<String, RunRecord>,
+    // v0.3 records, moved into `jobs` by migrate_legacy.
+    #[serde(default, skip_serializing)]
+    backup: Option<RunRecord>,
+    #[serde(default, skip_serializing)]
+    mirror: Option<RunRecord>,
 }
 
 impl History {
@@ -211,22 +355,42 @@ impl History {
             .unwrap_or_default()
     }
 
-    pub fn record(job: Job, ok: bool, text: &str) {
-        let mut h = Self::load();
-        let r = Some(RunRecord {
-            finished_unix: unix_now(),
-            ok,
-            text: text.to_string(),
-        });
-        match job {
-            Job::Backup => h.backup = r,
-            Job::Mirror => h.mirror = r,
-            Job::Restore => return,
-        }
+    fn save(&self) {
         if let Ok(p) = Self::path() {
             let _ = fs::create_dir_all(p.parent().unwrap());
-            let _ = fs::write(p, serde_json::to_string_pretty(&h).unwrap_or_default());
+            let _ = fs::write(p, serde_json::to_string_pretty(self).unwrap_or_default());
         }
+    }
+
+    pub fn record(job: &str, ok: bool, text: &str) {
+        let mut h = Self::load();
+        h.jobs.insert(
+            job.to_string(),
+            RunRecord {
+                finished_unix: unix_now(),
+                ok,
+                text: text.to_string(),
+            },
+        );
+        h.save();
+    }
+
+    pub fn forget(job: &str) {
+        let mut h = Self::load();
+        if h.jobs.remove(job).is_some() {
+            h.save();
+        }
+    }
+
+    fn migrate_legacy(backup_id: Option<&str>, mirror_id: Option<&str>) {
+        let mut h = Self::load();
+        if let (Some(id), Some(r)) = (backup_id, h.backup.take()) {
+            h.jobs.insert(id.to_string(), r);
+        }
+        if let (Some(id), Some(r)) = (mirror_id, h.mirror.take()) {
+            h.jobs.insert(id.to_string(), r);
+        }
+        h.save();
     }
 }
 
@@ -268,63 +432,52 @@ fn local_snapshot_time(spec: &RepoSpec) -> Option<i64> {
         .map(|d| d.as_secs() as i64)
 }
 
-/// One menu line: text and an SF Symbol name.
+/// A status line: text and an SF Symbol name.
 pub type Line = (String, &'static str);
 
-fn backup_line(cfg: &AppConfig, h: &History) -> Line {
-    let Some(spec) = &cfg.backup else {
-        return ("Бэкап не настроен".into(), "archivebox");
-    };
-    let snap = local_snapshot_time(spec);
-    match (&h.backup, snap) {
-        (Some(r), s) if s.is_none_or(|s| r.finished_unix + 120 >= s) => (
-            format!("Бэкап: {} — {}", when(r.finished_unix), r.text),
-            if r.ok {
-                "checkmark.circle"
-            } else {
-                "exclamationmark.triangle"
-            },
-        ),
-        (_, Some(s)) => (
-            format!("Бэкап: последний снапшот {}", when(s)),
-            "checkmark.circle",
-        ),
-        _ => ("Бэкап ещё не делался".into(), "clock"),
-    }
-}
+const OK: &str = "checkmark.circle";
+const WARN: &str = "exclamationmark.triangle";
 
-fn mirror_line(cfg: &AppConfig, h: &History) -> Line {
-    let Some(dest) = &cfg.mirror else {
-        return ("Зеркало не настроено".into(), "externaldrive");
-    };
-    let last = ibindle_core::mirror::load_last_run(dest);
-    match (&h.mirror, last) {
-        (Some(r), l)
-            if l.as_ref()
-                .is_none_or(|l| r.finished_unix + 120 >= l.finished_unix) =>
-        {
-            (
-                format!("Зеркало: {} — {}", when(r.finished_unix), r.text),
-                if r.ok {
-                    "checkmark.circle"
-                } else {
-                    "exclamationmark.triangle"
-                },
-            )
+/// Last result of a job when idle: "сегодня в 15:04 — завершён".
+pub fn idle_line(job: &JobCfg, h: &History) -> Line {
+    if !job.configured() {
+        return ("не настроено".into(), "gearshape");
+    }
+    let rec = h.jobs.get(&job.id);
+    match job.kind {
+        JobKind::Snapshots => {
+            let snap = job.repo.as_ref().and_then(local_snapshot_time);
+            match (rec, snap) {
+                (Some(r), s) if s.is_none_or(|s| r.finished_unix + 120 >= s) => (
+                    format!("{} — {}", when(r.finished_unix), r.text),
+                    if r.ok { OK } else { WARN },
+                ),
+                (_, Some(s)) => (format!("последний снапшот {}", when(s)), OK),
+                _ => ("ещё не запускалось".into(), "clock"),
+            }
         }
-        (_, Some(l)) => (
-            format!(
-                "Зеркало: {} — {}",
-                when(l.finished_unix),
-                mirror_summary(&l)
-            ),
-            if l.failed > 0 || l.stopped {
-                "exclamationmark.triangle"
-            } else {
-                "checkmark.circle"
-            },
-        ),
-        _ => ("Зеркало ещё не обновлялось".into(), "clock"),
+        JobKind::Mirror => {
+            let last = job
+                .mirror
+                .as_deref()
+                .and_then(ibindle_core::mirror::load_last_run);
+            match (rec, last) {
+                (Some(r), l)
+                    if l.as_ref()
+                        .is_none_or(|l| r.finished_unix + 120 >= l.finished_unix) =>
+                {
+                    (
+                        format!("{} — {}", when(r.finished_unix), r.text),
+                        if r.ok { OK } else { WARN },
+                    )
+                }
+                (_, Some(l)) => (
+                    format!("{} — {}", when(l.finished_unix), mirror_summary(&l)),
+                    if l.failed > 0 || l.stopped { WARN } else { OK },
+                ),
+                _ => ("ещё не запускалось".into(), "clock"),
+            }
+        }
     }
 }
 
@@ -345,20 +498,22 @@ pub fn mirror_summary(l: &ibindle_core::mirror::LastRun) -> String {
     s
 }
 
+/// Progress of the running activity: (phase line, details line, fraction 0..1).
+pub struct Live {
+    pub phase: String,
+    pub details: String,
+    pub fraction: Option<f64>,
+}
+
 impl Shared {
-    /// The two status lines at the top of the menu. Idle: last backup and last
-    /// mirror. Running: what is going on, and the progress.
-    pub fn lines(&self, cfg: &AppConfig) -> [Line; 2] {
+    /// What the worker is doing right now, if anything.
+    pub fn live(&self) -> Option<Live> {
         let s = self.status.lock().unwrap();
-        let Some(job) = s.running else {
-            drop(s);
-            let h = History::load();
-            return [backup_line(cfg, &h), mirror_line(cfg, &h)];
-        };
-        let what = match job {
-            Job::Backup => "Идёт бэкап",
-            Job::Mirror => "Обновляется зеркало",
-            Job::Restore => "Идёт восстановление",
+        let (activity, _) = s.running.as_ref()?;
+        let what = match activity {
+            Activity::Backup => "бэкап",
+            Activity::Mirror => "зеркало",
+            Activity::Restore => "восстановление",
         };
         let stopping = if s.stop_requests > 0 {
             " (останавливается…)"
@@ -366,13 +521,11 @@ impl Shared {
             ""
         };
         let Some(p) = &s.progress else {
-            return [
-                (
-                    format!("{what}: запуск…{stopping}"),
-                    "arrow.triangle.2.circlepath",
-                ),
-                (String::new(), ""),
-            ];
+            return Some(Live {
+                phase: format!("Идёт {what}: запуск…{stopping}"),
+                details: String::new(),
+                fraction: None,
+            });
         };
         let phase = match p.phase {
             Phase::Scanning => "проверка",
@@ -386,41 +539,64 @@ impl Shared {
             Phase::Failed => "ошибка",
         };
         let mut details = String::new();
+        let mut fraction = None;
         if p.total_files == 0 && p.total_bytes > 0 {
             details = format!(
                 "{} из {}",
                 ibindle_core::util::human(p.done_bytes),
                 ibindle_core::util::human(p.total_bytes)
             );
+            fraction = Some(p.done_bytes as f64 / p.total_bytes as f64);
         } else if p.total_files > 0 {
             details = format!("{} из {} файлов", p.done_files, p.total_files);
+            fraction = Some(p.done_files as f64 / p.total_files as f64);
         }
         if let Some(eta) = p.eta
             && !details.is_empty()
         {
             details.push_str(&format!(" · осталось ≈ {}", human_duration(eta)));
         }
-        [
+        Some(Live {
+            phase: format!("Идёт {what}: {phase}{stopping}"),
+            details,
+            fraction: fraction.map(|f| f.clamp(0.0, 1.0)),
+        })
+    }
+
+    /// One status line for a job: running, queued or its last result.
+    pub fn job_line(&self, job: &JobCfg, h: &History) -> Line {
+        let (running, queued) = {
+            let s = self.status.lock().unwrap();
             (
-                format!("{what}: {phase}{stopping}"),
-                "arrow.triangle.2.circlepath",
-            ),
-            (details, "hourglass"),
-        ]
+                s.running_job() == Some(job.id.as_str()),
+                s.queue.iter().position(|q| *q == job.id),
+            )
+        };
+        if running {
+            let live = self.live();
+            let text = match live {
+                Some(l) if !l.details.is_empty() => {
+                    format!("{} · {}", l.phase.trim_start_matches("Идёт "), l.details)
+                }
+                Some(l) => l.phase.trim_start_matches("Идёт ").to_string(),
+                None => "запуск…".into(),
+            };
+            return (text, "arrow.triangle.2.circlepath");
+        }
+        if let Some(n) = queued {
+            return (format!("в очереди ({})", n + 1), "hourglass");
+        }
+        idle_line(job, h)
     }
 
     /// Short text next to the menu bar icon.
     pub fn badge(&self) -> String {
-        let s = self.status.lock().unwrap();
-        match (&s.running, &s.progress) {
-            (None, _) => String::new(),
-            (Some(_), Some(p)) if p.total_files > 0 => {
-                format!(" {}%", p.done_files * 100 / p.total_files.max(1))
-            }
-            (Some(_), Some(p)) if p.total_bytes > 0 && p.done_bytes > 0 => {
-                format!(" {}%", p.done_bytes * 100 / p.total_bytes)
-            }
-            (Some(_), _) => " …".into(),
+        match self.live() {
+            None => String::new(),
+            Some(Live {
+                fraction: Some(f), ..
+            }) => format!(" {}%", (f * 100.0) as u32),
+            Some(_) => " …".into(),
         }
     }
 }

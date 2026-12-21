@@ -15,7 +15,7 @@ returns them to the cloud, so the backup is complete without filling your disk.
   replaced in iCloud go to a dated archive folder instead of disappearing.
 - **Storage:** external disk, NAS / SMB share, SFTP, S3-compatible (AWS, Backblaze B2,
   Cloudflare R2, Wasabi, MinIO…), WebDAV, restic REST server.
-- Native menu bar app written in Rust (`objc2`), plus a command-line tool.
+- Native macOS app written in Rust (`objc2`): any number of backup jobs, a main window and a menu bar icon, plus a command-line tool.
 
 Interface language: Russian for now. License: GPL-3.0-or-later.
 
@@ -48,9 +48,15 @@ SMB: имена, размер файлов больше 4 ГБ, совпаден
 
 ### Приложение
 
-Значок ☁︎ в строке меню: статус, процент, оставшееся время, запуск и остановка бэкапа
-и зеркала, восстановление (снапшот целиком, папка или отдельный файл, в новую папку),
-окно настроек (что защищать, хранилище, зеркало и его политика), журнал.
+Работа строится из **заданий**: каждое задание — это папка iCloud (или весь iCloud Drive)
+и место назначения, со снапшотами или зеркалом. Заданий может быть сколько угодно
+(например, одна и та же папка на внешний диск и в облако). Задания выполняются по очереди.
+
+Главное окно: слева список заданий с состоянием, справа выбранное задание на трёх вкладках —
+«Обзор» (последний запуск, прогресс, запуск и остановка), «Настройки» (название, что
+защищать, хранилище или папка зеркала и его политика) и «Восстановление» (снапшот целиком,
+папка или отдельный файл, в новую папку). Значок ☁︎ в строке меню показывает состояние
+заданий и процент, умеет запустить все задания, остановить и открыть окно.
 Пароли и ключи хранятся в Связке ключей.
 
 ### Утилита `ibindle`
@@ -99,7 +105,7 @@ SIGN_IDENTITY="iBindle Dev" sh make-app.sh
 |---|---|
 | `crates/core` | Библиотека: iCloud, бэкап (поверх `rustic_core`), зеркало, хранилища |
 | `crates/cli` | Утилита `ibindle` |
-| `crates/app` | Приложение в строке меню (`objc2-app-kit`) |
+| `crates/app` | Приложение: главное окно и значок в строке меню (`objc2-app-kit`) |
 | `crates/core/tests` | Сквозные тесты на «фейковом iCloud», идут в CI на macOS и Linux |
 
 Принятые решения и их причины — в [DECISIONS.md](DECISIONS.md).

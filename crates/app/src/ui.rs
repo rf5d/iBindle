@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The menu bar UI: an NSStatusItem with a menu, a 1-second timer that copies
-//! the worker's status into the menu, and modal dialogs for setup.
+//! The app: a menu bar icon with a short status menu, and the main window
+//! (jobs on the left, the selected job's tabs on the right). A 1-second timer
+//! copies the worker's status into both and starts queued jobs one by one.
 //!
 //! All AppKit calls happen on the main thread (enforced by `MainThreadMarker`
-//! and `MainThreadOnly`). Backups and mirrors run on a worker thread that only
-//! touches `Shared` (a Mutex), never AppKit.
+//! and `MainThreadOnly`). Jobs run on a worker thread that only touches
+//! `Shared` (a Mutex), never AppKit.
 
 use std::cell::{OnceCell, RefCell};
 use std::path::{Path, PathBuf};
@@ -22,42 +23,48 @@ use ibindle_core::{
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::NSImage;
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSApplicationActivationPolicy,
-    NSApplicationDelegate, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSSecureTextField,
-    NSStatusBar, NSStatusItem, NSTextField, NSVariableStatusItemLength, NSView, NSWindow,
+    NSApplicationDelegate, NSImage, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel,
+    NSSecureTextField, NSStatusBar, NSStatusItem, NSTabView, NSTabViewDelegate, NSTabViewItem,
+    NSTableViewSelectionDidChangeNotification, NSTextField, NSVariableStatusItemLength, NSView,
     NSWindowDelegate, NSWorkspace,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSArray, NSInteger, NSNotification, NSObject, NSObjectProtocol, NSPoint,
-    NSRect, NSSize, NSString, NSTimer, NSURL, ns_string,
+    MainThreadMarker, NSActivityOptions, NSArray, NSInteger, NSNotification, NSNotificationCenter,
+    NSObject, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, NSTimer, NSURL,
+    ns_string,
 };
 
-use crate::restore::{RestoreUi, Tree};
-use crate::settings::SettingsUi;
+use crate::restore::Tree;
+use crate::settings::{SettingsUi, friendly_path};
 use crate::state::{
-    AppConfig, AppReporter, History, Job, Shared, config_path, keychain_get, keychain_set,
-    load_secrets, log_path, spec_key, store_secrets,
+    Activity, AppConfig, AppReporter, History, JobCfg, JobKind, Shared, config_path, keychain_get,
+    keychain_set, load_secrets, log_path, spec_key, store_secrets,
 };
+use crate::window::{MainUi, Row, RowState, TAB_OVERVIEW, TAB_RESTORE, TAB_SETTINGS};
 
 #[derive(Default)]
 pub struct Ivars {
     shared: Shared,
     status_item: OnceCell<Retained<NSStatusItem>>,
-    line1: OnceCell<Retained<NSMenuItem>>,
-    line2: OnceCell<Retained<NSMenuItem>>,
-    backup_item: OnceCell<Retained<NSMenuItem>>,
-    mirror_item: OnceCell<Retained<NSMenuItem>>,
+    menu: OnceCell<Retained<NSMenu>>,
+    /// The per-job status lines at the top of the status menu, and the
+    /// job list they were built for (rebuilt when it changes).
+    menu_lines: RefCell<Vec<Retained<NSMenuItem>>>,
+    menu_sig: RefCell<String>,
+    run_all_item: OnceCell<Retained<NSMenuItem>>,
     stop_item: OnceCell<Retained<NSMenuItem>>,
     timer: OnceCell<Retained<NSTimer>>,
-    settings: RefCell<Option<SettingsUi>>,
+    main: RefCell<Option<MainUi>>,
+    /// Id of the job shown on the right of the main window.
+    selected: RefCell<Option<String>>,
     restore: RefCell<Option<RestoreState>>,
 }
 
-/// The open Restore window plus what it needs to read the repository.
+/// The snapshot list loaded in the Restore tab, and what is needed to read it.
 struct RestoreState {
-    ui: RestoreUi,
+    job: String,
     spec: RepoSpec,
     password: String,
 }
@@ -79,34 +86,105 @@ define_class!(
         fn did_finish_launching(&self, _n: &NSNotification) {
             self.setup();
         }
+
+        // Click on the Dock icon: show the main window.
+        // SAFETY: signature matches -applicationShouldHandleReopen:hasVisibleWindows:.
+        #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+        fn reopen(&self, _app: &NSApplication, _visible: bool) -> bool {
+            self.show_main(None);
+            true
+        }
     }
 
     // SAFETY: NSWindowDelegate has no safety requirements.
     unsafe impl NSWindowDelegate for Delegate {
         // SAFETY: signature matches -windowWillClose:.
         #[unsafe(method(windowWillClose:))]
-        fn window_will_close(&self, n: &NSNotification) {
-            self.after_window_hidden(n.object().as_deref());
+        fn window_will_close(&self, _n: &NSNotification) {
+            self.leave_job();
+            NSApplication::sharedApplication(self.mtm())
+                .setActivationPolicy(NSApplicationActivationPolicy::Accessory);
         }
     }
 
-    // Menu actions and the timer. SAFETY (all): signatures are `-(void)name:(id)sender`.
+    // SAFETY: NSTabViewDelegate has no safety requirements.
+    unsafe impl NSTabViewDelegate for Delegate {
+        // SAFETY: signature matches -tabView:didSelectTabViewItem:.
+        #[unsafe(method(tabView:didSelectTabViewItem:))]
+        fn tab_selected(&self, _tv: &NSTabView, _item: Option<&NSTabViewItem>) {
+            self.on_tab_selected();
+        }
+    }
+
+    // Actions, notifications and the timer.
+    // SAFETY (all): signatures are `-(void)name:(id)sender`.
     impl Delegate {
-        #[unsafe(method(backupNow:))]
-        fn backup_now(&self, _sender: Option<&AnyObject>) {
-            self.guard(|| self.start_backup());
+        #[unsafe(method(jobSelected:))]
+        fn job_selected(&self, _n: Option<&AnyObject>) {
+            self.on_job_selected();
         }
 
-        #[unsafe(method(mirrorNow:))]
-        fn mirror_now(&self, _sender: Option<&AnyObject>) {
-            self.guard(|| self.start_mirror());
+        #[unsafe(method(jobAdd:))]
+        fn job_add(&self, _sender: Option<&AnyObject>) {
+            self.guard(|| self.add_job());
+        }
+
+        #[unsafe(method(jobRemove:))]
+        fn job_remove(&self, _sender: Option<&AnyObject>) {
+            self.guard(|| self.remove_job());
+        }
+
+        #[unsafe(method(jobRun:))]
+        fn job_run(&self, _sender: Option<&AnyObject>) {
+            if let Some(id) = self.selected_id() {
+                self.guard(|| self.enqueue(&[id]));
+            }
+        }
+
+        #[unsafe(method(runAll:))]
+        fn run_all(&self, _sender: Option<&AnyObject>) {
+            self.guard(|| {
+                let ids: Vec<String> = AppConfig::load()?
+                    .jobs
+                    .iter()
+                    .filter(|j| j.configured())
+                    .map(|j| j.id.clone())
+                    .collect();
+                self.enqueue(&ids)
+            });
         }
 
         #[unsafe(method(stop:))]
         fn stop(&self, _sender: Option<&AnyObject>) {
-            let n = self.ivars().shared.cancel.request();
-            self.ivars().shared.status.lock().unwrap().stop_requests = n;
+            let shared = &self.ivars().shared;
+            let n = shared.cancel.request();
+            let mut s = shared.status.lock().unwrap();
+            s.stop_requests = n;
+            // "Stop" means stop everything, not "go on with the next job".
+            s.queue.clear();
+            drop(s);
             self.refresh();
+        }
+
+        /// The button at the end of a row in the job list (tag = row).
+        #[unsafe(method(rowAction:))]
+        fn row_action(&self, sender: Option<&AnyObject>) {
+            let row = sender
+                .and_then(|s| s.downcast_ref::<objc2_app_kit::NSControl>())
+                .map(|c| c.tag());
+            if let Some(row) = row {
+                self.guard(|| self.row_action_at(row));
+            }
+        }
+
+        #[unsafe(method(openMain:))]
+        fn open_main(&self, _sender: Option<&AnyObject>) {
+            self.show_main(None);
+        }
+
+        #[unsafe(method(openSettings:))]
+        fn open_settings(&self, _sender: Option<&AnyObject>) {
+            self.show_main(Some(TAB_SETTINGS));
         }
 
         #[unsafe(method(openLog:))]
@@ -121,11 +199,6 @@ define_class!(
             });
         }
 
-        #[unsafe(method(openSettings:))]
-        fn open_settings(&self, _sender: Option<&AnyObject>) {
-            self.show_settings();
-        }
-
         #[unsafe(method(openSettingsFile:))]
         fn open_settings_file(&self, _sender: Option<&AnyObject>) {
             self.guard(|| {
@@ -138,11 +211,24 @@ define_class!(
             });
         }
 
+        #[unsafe(method(jobRenamePrompt:))]
+        fn job_rename_prompt(&self, _sender: Option<&AnyObject>) {
+            self.guard(|| self.rename_prompt());
+        }
+
+        #[unsafe(method(settingsSave:))]
+        fn settings_save(&self, _sender: Option<&AnyObject>) {
+            self.guard(|| self.save_settings());
+        }
+
+        #[unsafe(method(settingsRename:))]
+        fn settings_rename(&self, _sender: Option<&AnyObject>) {
+            self.guard(|| self.rename_job());
+        }
+
         #[unsafe(method(settingsKindChanged:))]
         fn settings_kind_changed(&self, _sender: Option<&AnyObject>) {
-            if let Some(ui) = self.ivars().settings.borrow().as_ref() {
-                ui.apply_kind();
-            }
+            self.with_settings(|ui| ui.apply_kind());
         }
 
         #[unsafe(method(settingsChooseSource:))]
@@ -169,9 +255,7 @@ define_class!(
             ) else {
                 return;
             };
-            if let Some(ui) = self.ivars().settings.borrow().as_ref() {
-                ui.set_backup_folder(&dir);
-            }
+            self.with_settings(|ui| ui.set_backup_folder(&dir));
             // Choosing the folder is the whole step: connect right away.
             self.guard(|| self.connect_backup());
         }
@@ -183,49 +267,26 @@ define_class!(
 
         #[unsafe(method(settingsChooseMirror:))]
         fn settings_choose_mirror(&self, _sender: Option<&AnyObject>) {
-            self.guard(|| self.choose_mirror().map(|_| ()));
-            self.refill_part(|ui, cfg| ui.fill_mirror(cfg));
+            self.guard(|| self.choose_mirror());
+            self.refill(|ui, job| ui.fill_mirror(job));
         }
 
         #[unsafe(method(settingsChangePolicy:))]
         fn settings_change_policy(&self, _sender: Option<&AnyObject>) {
             self.guard(|| self.change_policy());
-            self.refill_part(|ui, cfg| ui.fill_mirror(cfg));
+            self.refill(|ui, job| ui.fill_mirror(job));
         }
 
-        #[unsafe(method(settingsClose:))]
-        fn settings_close(&self, _sender: Option<&AnyObject>) {
-            let cfg = AppConfig::load().unwrap_or_default();
-            let unsaved = self
-                .ivars()
-                .settings
-                .borrow()
-                .as_ref()
-                .is_some_and(|ui| ui.backup_unsaved(&cfg));
-            if unsaved {
-                match self.alert(
-                    "Настройки бэкапа не сохранены",
-                    "Хранилище бэкапа изменено, но ещё не подключено: без этого настройки не сохранятся.",
-                    &["Подключить сейчас…", "Закрыть без сохранения", "Отмена"],
-                    NSAlertStyle::Warning,
-                    None,
-                ) {
-                    0 => {
-                        self.guard(|| self.connect_backup());
-                        return;
-                    }
-                    1 => {}
-                    _ => return,
-                }
-            }
-            if let Some(ui) = self.ivars().settings.borrow().as_ref() {
-                self.hide_window(&ui.window);
-            }
+        #[unsafe(method(restoreLoad:))]
+        fn restore_load(&self, _sender: Option<&AnyObject>) {
+            self.guard(|| self.load_restore());
         }
 
-        #[unsafe(method(restore:))]
-        fn restore(&self, _sender: Option<&AnyObject>) {
-            self.guard(|| self.open_restore());
+        #[unsafe(method(restoreRevealMirror:))]
+        fn restore_reveal_mirror(&self, _sender: Option<&AnyObject>) {
+            if let Some(dest) = self.selected_job().and_then(|j| j.mirror) {
+                reveal(&dest);
+            }
         }
 
         #[unsafe(method(restoreSnapshotChanged:))]
@@ -235,15 +296,8 @@ define_class!(
 
         #[unsafe(method(restoreToggle:))]
         fn restore_toggle(&self, _sender: Option<&AnyObject>) {
-            if let Some(st) = self.ivars().restore.borrow().as_ref() {
-                st.ui.toggle_clicked();
-            }
-        }
-
-        #[unsafe(method(restoreCancel:))]
-        fn restore_cancel(&self, _sender: Option<&AnyObject>) {
-            if let Some(st) = self.ivars().restore.borrow().as_ref() {
-                self.hide_window(&st.ui.window);
+            if let Some(ui) = self.ivars().main.borrow().as_ref() {
+                ui.restore.toggle_clicked();
             }
         }
 
@@ -274,6 +328,7 @@ define_class!(
 
         #[unsafe(method(tick:))]
         fn tick(&self, _timer: &NSTimer) {
+            self.start_next_queued();
             self.refresh();
         }
     }
@@ -290,22 +345,7 @@ impl Delegate {
         self
     }
 
-    fn item(&self, title: &str, action: Option<Sel>) -> Retained<NSMenuItem> {
-        self.item_with_icon(title, action, "")
-    }
-
-    fn item_with_icon(
-        &self,
-        title: &str,
-        action: Option<Sel>,
-        symbol: &str,
-    ) -> Retained<NSMenuItem> {
-        let item = self.item_plain(title, action);
-        set_icon(&item, symbol);
-        item
-    }
-
-    fn item_plain(&self, title: &str, action: Option<Sel>) -> Retained<NSMenuItem> {
+    fn item(&self, title: &str, action: Option<Sel>, symbol: &str) -> Retained<NSMenuItem> {
         let mtm = self.mtm();
         // SAFETY: `action` names a method this class implements (see define_class!).
         let item = unsafe {
@@ -322,58 +362,39 @@ impl Delegate {
         } else {
             item.setEnabled(false);
         }
+        set_icon(&item, symbol);
         item
     }
 
     fn setup(&self) {
         let mtm = self.mtm();
         let app = NSApplication::sharedApplication(mtm);
-        // Menu bar only: no Dock icon, no main window.
+        // Menu bar icon; the main window turns the app into a regular one while open.
         app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-
         install_main_menu(mtm, self.target());
+
         let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
         if let Some(button) = item.button(mtm) {
             button.setTitle(ns_string!("☁︎"));
         }
-
         let menu = NSMenu::new(mtm);
         menu.setAutoenablesItems(false);
-        let iv = self.ivars();
-        let line1 = self.item("", None);
-        let line2 = self.item("", None);
-        let backup =
-            self.item_with_icon("Сделать бэкап сейчас", Some(sel!(backupNow:)), "archivebox");
-        let mirror = self.item_with_icon(
-            "Обновить зеркало сейчас",
-            Some(sel!(mirrorNow:)),
-            "externaldrive",
-        );
-        let stop = self.item_with_icon("Остановить", Some(sel!(stop:)), "stop.circle");
-        for it in [&line1, &line2] {
-            menu.addItem(it);
-        }
+        let run_all = self.item("Запустить все задания", Some(sel!(runAll:)), "play.circle");
+        let stop = self.item("Остановить", Some(sel!(stop:)), "stop.circle");
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        for it in [&backup, &mirror, &stop] {
-            menu.addItem(it);
-        }
+        menu.addItem(&run_all);
+        menu.addItem(&stop);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        menu.addItem(&self.item_with_icon(
-            "Восстановить из бэкапа…",
-            Some(sel!(restore:)),
-            "clock.arrow.circlepath",
-        ));
-        menu.addItem(&self.item_with_icon("Настройки…", Some(sel!(openSettings:)), "gearshape"));
-        menu.addItem(&self.item_with_icon("Открыть журнал", Some(sel!(openLog:)), "doc.text"));
+        menu.addItem(&self.item("Открыть iBindle…", Some(sel!(openMain:)), "macwindow"));
+        menu.addItem(&self.item("Открыть журнал", Some(sel!(openLog:)), "doc.text"));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        menu.addItem(&self.item_with_icon("Выйти из iBindle", Some(sel!(quit:)), "power"));
+        menu.addItem(&self.item("Выйти из iBindle", Some(sel!(quit:)), "power"));
         item.setMenu(Some(&menu));
 
+        let iv = self.ivars();
         let _ = iv.status_item.set(item);
-        let _ = iv.line1.set(line1);
-        let _ = iv.line2.set(line2);
-        let _ = iv.backup_item.set(backup);
-        let _ = iv.mirror_item.set(mirror);
+        let _ = iv.menu.set(menu);
+        let _ = iv.run_all_item.set(run_all);
         let _ = iv.stop_item.set(stop);
 
         // SAFETY: `tick:` is implemented above and takes the timer as argument.
@@ -389,57 +410,67 @@ impl Delegate {
         let _ = iv.timer.set(timer);
         self.refresh();
 
-        let cfg = AppConfig::load().unwrap_or_default();
-        if cfg.backup.is_none() && cfg.mirror.is_none() {
-            self.alert(
-                "iBindle",
-                "Приложение живёт в строке меню (значок ☁︎).\n\nСейчас откроются настройки: выберите, куда делать бэкап (снапшоты с историей версий и шифрованием) и/или куда класть зеркало (обычная копия файлов, которую видно в Finder). Можно и то и другое.",
-                &["Понятно"],
-                NSAlertStyle::Informational,
-                None,
-            );
-            self.show_settings();
+        // No jobs yet: open the window so the user sees where to start.
+        if AppConfig::load().map(|c| c.jobs.is_empty()).unwrap_or(true) {
+            self.show_main(None);
         }
     }
 
-    /// Copies the shared status into the menu.
+    // ------------------------------------------------------------ refresh
+
+    /// Copies the shared status into the status menu and the main window.
     fn refresh(&self) {
         let iv = self.ivars();
-        let reveal = iv.shared.status.lock().unwrap().reveal.take();
-        if let Some(p) = reveal {
-            let url = NSURL::fileURLWithPath(&NSString::from_str(&p.to_string_lossy()));
-            NSWorkspace::sharedWorkspace()
-                .activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[url]));
+        let reveal_path = iv.shared.status.lock().unwrap().reveal.take();
+        if let Some(p) = reveal_path {
+            reveal(&p);
         }
-        let shared = &iv.shared;
-        let (running, stops) = {
-            let s = shared.status.lock().unwrap();
-            (s.running.is_some(), s.stop_requests)
-        };
         let cfg = AppConfig::load().unwrap_or_default();
-        let [l1, l2] = shared.lines(&cfg);
-        for (item, (text, symbol)) in [(iv.line1.get(), l1), (iv.line2.get(), l2)] {
-            if let Some(it) = item {
-                it.setTitle(&NSString::from_str(&text));
-                it.setHidden(text.is_empty());
+        let hist = History::load();
+        let shared = &iv.shared;
+        let lines: Vec<(String, (String, &'static str))> = cfg
+            .jobs
+            .iter()
+            .map(|j| (j.name.clone(), shared.job_line(j, &hist)))
+            .collect();
+        self.refresh_menu(&cfg, &lines);
+        self.refresh_window(&cfg, &lines);
+    }
+
+    fn refresh_menu(&self, cfg: &AppConfig, lines: &[(String, (String, &'static str))]) {
+        let iv = self.ivars();
+        let mtm = self.mtm();
+        let (running, stops) = {
+            let s = iv.shared.status.lock().unwrap();
+            (s.running.is_some() || !s.queue.is_empty(), s.stop_requests)
+        };
+        let Some(menu) = iv.menu.get() else { return };
+        let sig: String = cfg.jobs.iter().map(|j| format!("{}\u{1}", j.id)).collect();
+        if *iv.menu_sig.borrow() != sig {
+            for old in iv.menu_lines.borrow_mut().drain(..) {
+                menu.removeItem(&old);
+            }
+            let mut new = vec![];
+            if cfg.jobs.is_empty() {
+                new.push(self.item("Заданий пока нет", None, "tray"));
+            }
+            for _ in &cfg.jobs {
+                new.push(self.item("", None, ""));
+            }
+            for (i, it) in new.iter().enumerate() {
+                menu.insertItem_atIndex(it, i as NSInteger);
+            }
+            *iv.menu_lines.borrow_mut() = new;
+            *iv.menu_sig.borrow_mut() = sig;
+        }
+        if !cfg.jobs.is_empty() {
+            for (it, (name, (text, symbol))) in iv.menu_lines.borrow().iter().zip(lines) {
+                it.setTitle(&NSString::from_str(&format!("{name}: {text}")));
                 set_icon(it, symbol);
             }
         }
-        if let Some(it) = iv.backup_item.get() {
-            it.setEnabled(!running);
-            it.setTitle(&NSString::from_str(if cfg.backup.is_some() {
-                "Сделать бэкап сейчас"
-            } else {
-                "Сделать бэкап… (сначала настроить)"
-            }));
-        }
-        if let Some(it) = iv.mirror_item.get() {
-            it.setEnabled(!running);
-            it.setTitle(&NSString::from_str(if cfg.mirror.is_some() {
-                "Обновить зеркало сейчас"
-            } else {
-                "Обновить зеркало… (сначала настроить)"
-            }));
+        if let Some(it) = iv.run_all_item.get() {
+            it.setEnabled(cfg.jobs.iter().any(|j| j.configured()));
         }
         if let Some(it) = iv.stop_item.get() {
             it.setEnabled(running && stops < 2);
@@ -450,10 +481,99 @@ impl Delegate {
             }));
         }
         if let Some(item) = iv.status_item.get()
-            && let Some(button) = item.button(self.mtm())
+            && let Some(button) = item.button(mtm)
         {
-            button.setTitle(&NSString::from_str(&format!("☁︎{}", shared.badge())));
+            button.setTitle(&NSString::from_str(&format!("☁︎{}", iv.shared.badge())));
         }
+    }
+
+    fn refresh_window(&self, cfg: &AppConfig, lines: &[(String, (String, &'static str))]) {
+        let iv = self.ivars();
+        let main = iv.main.borrow();
+        let Some(ui) = main.as_ref() else { return };
+        let (running, queue) = {
+            let s = iv.shared.status.lock().unwrap();
+            (s.running_job().map(str::to_string), s.queue.clone())
+        };
+        ui.set_rows(
+            lines
+                .iter()
+                .zip(&cfg.jobs)
+                .map(|((name, (text, symbol)), job)| Row {
+                    name: name.clone(),
+                    status: format!("{} {text}", symbol_char(symbol)),
+                    state: if running.as_deref() == Some(job.id.as_str()) {
+                        RowState::Running
+                    } else if queue.contains(&job.id) {
+                        RowState::Queued
+                    } else if job.configured() {
+                        RowState::Idle
+                    } else {
+                        RowState::Unconfigured
+                    },
+                })
+                .collect(),
+        );
+        let Some(job) = self.selected_id().and_then(|id| cfg.job(&id).cloned()) else {
+            return;
+        };
+        ui.settings.sync_name(&job.name);
+        ui.settings.set_dirty(ui.settings.is_dirty(&job));
+        let o = &ui.overview;
+        o.title.setStringValue(&NSString::from_str(&job.name));
+        o.kind.setStringValue(&NSString::from_str(job.kind_text()));
+        let source = job
+            .source
+            .as_deref()
+            .map_or("весь iCloud Drive".to_string(), friendly_path);
+        o.source
+            .setStringValue(&NSString::from_str(&format!("Что: {source}")));
+        o.dest
+            .setStringValue(&NSString::from_str(&format!("Куда: {}", dest_text(&job))));
+        let hist = History::load();
+        let (last, symbol) = crate::state::idle_line(&job, &hist);
+        o.last.setStringValue(&NSString::from_str(&format!(
+            "{} {last}",
+            symbol_char(symbol)
+        )));
+        let (is_running, queued) = {
+            let s = iv.shared.status.lock().unwrap();
+            (
+                s.running_job() == Some(job.id.as_str()),
+                s.queue.iter().position(|q| *q == job.id),
+            )
+        };
+        let live = if is_running { iv.shared.live() } else { None };
+        match (&live, queued) {
+            (Some(l), _) => {
+                o.phase.setStringValue(&NSString::from_str(&l.phase));
+                o.details.setStringValue(&NSString::from_str(&l.details));
+                o.progress.setHidden(false);
+                o.progress.setDoubleValue(l.fraction.unwrap_or(0.0));
+            }
+            (None, Some(n)) => {
+                o.phase.setStringValue(&NSString::from_str(&format!(
+                    "В очереди: {}-е, запустится после текущего задания",
+                    n + 1
+                )));
+                o.details.setStringValue(&NSString::from_str(""));
+                o.progress.setHidden(true);
+            }
+            (None, None) => {
+                o.phase.setStringValue(&NSString::from_str(""));
+                o.details.setStringValue(&NSString::from_str(""));
+                o.progress.setHidden(true);
+            }
+        }
+        let stops = iv.shared.status.lock().unwrap().stop_requests;
+        o.run
+            .setEnabled(job.configured() && !is_running && queued.is_none());
+        o.run.setTitle(&NSString::from_str(if job.configured() {
+            "Запустить"
+        } else {
+            "Запустить (сначала настроить)"
+        }));
+        o.stop.setEnabled(is_running && stops < 2);
     }
 
     /// Runs an action and shows any error in an alert.
@@ -569,239 +689,6 @@ impl Delegate {
         url.path().map(|p| PathBuf::from(p.to_string()))
     }
 
-    // ------------------------------------------------------------ backup
-
-    /// Repository password from the Keychain, or asked (and then saved).
-    fn password_for(&self, bare: &RepoSpec) -> Option<String> {
-        let account = spec_key(bare);
-        if let Some(p) = keychain_get(&account) {
-            return Some(p);
-        }
-        let pw = self.ask_password(
-            "Пароль бэкапа",
-            &format!("Введите пароль от бэкапа в {}.", bare.display()),
-            false,
-        )?;
-        let _ = keychain_set(&account, &pw);
-        Some(pw)
-    }
-
-    /// "Connect" in Settings: open an existing repository or create a new one.
-    fn connect_backup(&self) -> Result<()> {
-        let full = match self.ivars().settings.borrow().as_ref() {
-            Some(ui) => ui.read_spec()?,
-            None => return Ok(()),
-        };
-        if !full.location.contains(':') {
-            let cfg = AppConfig::load()?;
-            let folder = Path::new(&full.location);
-            if let Some(m) = &cfg.mirror
-                && overlaps(folder, m)
-            {
-                bail!(
-                    "Бэкап и зеркало должны лежать в разных папках, не вложенных друг в друга. \
-                     Сейчас зеркало в {}.",
-                    m.display()
-                );
-            }
-            if overlaps(folder, &cfg.source_root()?) {
-                bail!(
-                    "Папка бэкапа не может быть внутри защищаемой папки iCloud (или содержать её)."
-                );
-            }
-        }
-        self.set_settings_status("Проверяю доступ…");
-        let exists = full
-            .exists()
-            .map_err(|e| anyhow!("Не удалось связаться с хранилищем: {e:#}"))?;
-        let pw = if exists {
-            let Some(pw) = self.ask_password(
-                "Существующий бэкап",
-                "Здесь уже есть бэкап. Введите его пароль.",
-                false,
-            ) else {
-                self.set_settings_status("Отменено.");
-                return Ok(());
-            };
-            full.open(&pw)
-                .map_err(|e| anyhow!("Не удалось открыть бэкап (неверный пароль?): {e:#}"))?;
-            pw
-        } else {
-            if !full.location.contains(':') {
-                let dir = Path::new(&full.location);
-                if dir.exists()
-                    && std::fs::read_dir(dir)?
-                        .flatten()
-                        .any(|e| e.file_name() != ".DS_Store")
-                {
-                    bail!(
-                        "Папка {} не пуста. Выберите пустую папку или папку с уже существующим бэкапом.",
-                        dir.display()
-                    );
-                }
-            }
-            let Some(pw) = self.ask_password(
-                "Пароль для нового бэкапа",
-                "Бэкап будет зашифрован этим паролем. Сохраните его в надёжном месте (например, в менеджере паролей): \
-                 если пароль потерять, восстановить файлы не сможет никто, включая разработчиков. \
-                 На этом Mac пароль будет храниться в Связке ключей.",
-                true,
-            ) else {
-                self.set_settings_status("Отменено.");
-                return Ok(());
-            };
-            full.init(&pw)?;
-            pw
-        };
-        let bare = store_secrets(&full)?;
-        keychain_set(&spec_key(&bare), &pw)?;
-        let mut cfg = AppConfig::load()?;
-        cfg.backup = Some(bare);
-        cfg.save()?;
-        self.refill_part(|ui, cfg| ui.fill_backup(cfg));
-        self.set_settings_status(if exists {
-            "Подключено к существующему бэкапу."
-        } else {
-            "Создан новый бэкап."
-        });
-        Ok(())
-    }
-
-    fn set_settings_status(&self, text: &str) {
-        if let Some(ui) = self.ivars().settings.borrow().as_ref() {
-            ui.set_status(text);
-        }
-    }
-
-    fn show_settings(&self) {
-        let mtm = self.mtm();
-        if self.ivars().settings.borrow().is_none() {
-            let ui = crate::settings::build(mtm, self.target());
-            *self.ivars().settings.borrow_mut() = Some(ui);
-        }
-        let visible = self
-            .ivars()
-            .settings
-            .borrow()
-            .as_ref()
-            .is_some_and(|ui| ui.window.isVisible());
-        if !visible {
-            self.refill_settings();
-        }
-        if let Some(ui) = self.ivars().settings.borrow().as_ref() {
-            self.present(&ui.window);
-        }
-    }
-
-    /// Shows one of our windows. While a window is open the app behaves like a
-    /// regular app (own menu bar with ⌘Q/⌘W, Dock icon); see `after_window_hidden`.
-    fn present(&self, window: &NSWindow) {
-        let mtm = self.mtm();
-        let app = NSApplication::sharedApplication(mtm);
-        window.setDelegate(Some(ProtocolObject::from_ref(self)));
-        app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
-        #[allow(deprecated)]
-        app.activateIgnoringOtherApps(true);
-        if !window.isVisible() {
-            window.center();
-        }
-        window.makeKeyAndOrderFront(None);
-    }
-
-    fn hide_window(&self, window: &NSWindow) {
-        window.orderOut(None);
-        self.after_window_hidden(None);
-    }
-
-    /// Back to a menu-bar-only app once none of our windows is on screen.
-    /// `closing` is a window that is about to close but still reports visible.
-    fn after_window_hidden(&self, closing: Option<&AnyObject>) {
-        let is_closing = |w: &NSWindow| {
-            closing.is_some_and(|c| std::ptr::eq(c, w as *const NSWindow as *const AnyObject))
-        };
-        let iv = self.ivars();
-        let mut visible = false;
-        if let Some(ui) = iv.settings.borrow().as_ref() {
-            visible |= ui.window.isVisible() && !is_closing(&ui.window);
-        }
-        if let Some(st) = iv.restore.borrow().as_ref() {
-            visible |= st.ui.window.isVisible() && !is_closing(&st.ui.window);
-        }
-        if !visible {
-            NSApplication::sharedApplication(self.mtm())
-                .setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-        }
-    }
-
-    /// Refreshes one part of the Settings window, keeping unsaved typing elsewhere.
-    fn refill_part(&self, f: impl FnOnce(&SettingsUi, &AppConfig)) {
-        let cfg = AppConfig::load().unwrap_or_default();
-        if let Some(ui) = self.ivars().settings.borrow().as_ref() {
-            f(ui, &cfg);
-        }
-        self.refresh();
-    }
-
-    fn refill_settings(&self) {
-        let cfg = AppConfig::load().unwrap_or_default();
-        if let Some(ui) = self.ivars().settings.borrow().as_ref() {
-            ui.fill(&cfg);
-        }
-        self.refresh();
-    }
-
-    /// Changes what is protected. A mirror made from another folder cannot be
-    /// reused (it would look like everything was deleted), so it is unlinked.
-    fn set_source(&self, dir: Option<PathBuf>) -> Result<()> {
-        let mut cfg = AppConfig::load()?;
-        cfg.source = dir;
-        let source = cfg.source_root()?;
-        if let Some(dest) = &cfg.mirror
-            && let Ok(Some(s)) = mirror::load_settings(dest)
-            && s.source != source
-        {
-            self.info(
-                "Зеркало отключено",
-                &format!(
-                    "Папка зеркала {} содержит копию другой папки. Для новой папки выберите в настройках новое место для зеркала.",
-                    dest.display()
-                ),
-            );
-            cfg.mirror = None;
-        }
-        cfg.save()?;
-        self.refill_part(|ui, cfg| {
-            ui.fill_source(cfg);
-            ui.fill_mirror(cfg);
-        });
-        Ok(())
-    }
-
-    fn start_backup(&self) -> Result<()> {
-        let cfg = AppConfig::load()?;
-        let Some(bare) = cfg.backup.clone() else {
-            self.show_settings();
-            return Ok(());
-        };
-        let Some(pw) = self.password_for(&bare) else {
-            return Ok(());
-        };
-        let spec = load_secrets(&bare);
-        let root = AppConfig::load()?.source_root()?;
-        let bcfg = BackupConfig::new(root.clone(), journal_path("backup", &spec.location, &root)?);
-        self.start_job(Job::Backup, move |rep, cancel| {
-            let o = run_backup(&spec, &pw, native_cloud()?, &bcfg, rep, cancel)?;
-            Ok(if o.complete {
-                "завершён".to_string()
-            } else {
-                format!("сохранён частично, осталось {} файлов", o.remaining_files)
-            })
-        });
-        Ok(())
-    }
-
-    // ------------------------------------------------------------ mirror
-
     /// The mandatory, explicit choice of what happens to deleted files.
     fn ask_policy(&self) -> Option<DeletedPolicy> {
         let mtm = self.mtm();
@@ -850,38 +737,596 @@ impl Delegate {
         }
     }
 
-    fn choose_mirror(&self) -> Result<bool> {
-        let Some(dir) = self.choose_folder(
-            "Выберите папку для зеркала: на внешнем диске, флешке или сетевом диске. \
-             В ней появится обычная копия iCloud Drive.",
-        ) else {
-            return Ok(false);
-        };
-        let cfg = AppConfig::load()?;
-        let source = cfg.source_root()?;
-        let typed = self
+    // ------------------------------------------------------------ main window
+
+    /// Opens the main window (building it the first time), optionally on a tab.
+    fn show_main(&self, tab: Option<isize>) {
+        let mtm = self.mtm();
+        if self.ivars().main.borrow().is_none() {
+            let ui = crate::window::build(mtm, self.target());
+            ui.window.setDelegate(Some(ProtocolObject::from_ref(self)));
+            ui.tabs.setDelegate(Some(ProtocolObject::from_ref(self)));
+            // SAFETY: jobSelected: is implemented above; the observer (the app
+            // delegate) and the table live as long as the app.
+            unsafe {
+                NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                    self.target(),
+                    sel!(jobSelected:),
+                    Some(NSTableViewSelectionDidChangeNotification),
+                    Some(&ui.table),
+                );
+            }
+            *self.ivars().main.borrow_mut() = Some(ui);
+            self.refresh();
+            let cfg = AppConfig::load().unwrap_or_default();
+            if !cfg.jobs.is_empty() {
+                self.select_job_row(0);
+            }
+        }
+        let app = NSApplication::sharedApplication(mtm);
+        app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+        if let Some(ui) = self.ivars().main.borrow().as_ref() {
+            if let Some(t) = tab {
+                ui.show_tab(t);
+            }
+            ui.window.makeKeyAndOrderFront(None);
+        }
+    }
+
+    fn select_job_row(&self, row: usize) {
+        if let Some(ui) = self.ivars().main.borrow().as_ref() {
+            ui.select_row(row as isize);
+        }
+        // Selecting programmatically also posts the notification, but only if
+        // the selection changed; make sure the right side is filled.
+        self.on_job_selected();
+    }
+
+    fn selected_id(&self) -> Option<String> {
+        self.ivars().selected.borrow().clone()
+    }
+
+    fn selected_job(&self) -> Option<JobCfg> {
+        let id = self.selected_id()?;
+        AppConfig::load().ok()?.job(&id).cloned()
+    }
+
+    fn with_settings(&self, f: impl FnOnce(&SettingsUi)) {
+        if let Some(ui) = self.ivars().main.borrow().as_ref() {
+            f(&ui.settings);
+        }
+    }
+
+    /// The list selection changed: show that job on the right.
+    fn on_job_selected(&self) {
+        let row = self
             .ivars()
-            .settings
+            .main
             .borrow()
             .as_ref()
-            .and_then(|ui| ui.typed_backup_folder());
-        let saved = cfg
-            .backup
+            .and_then(|ui| ui.selected_row());
+        let cfg = AppConfig::load().unwrap_or_default();
+        let new = row.and_then(|r| cfg.jobs.get(r)).map(|j| j.id.clone());
+        if new == self.selected_id() {
+            return;
+        }
+        self.leave_job();
+        // The Restore tab shows one job's snapshots at a time.
+        let other = self
+            .ivars()
+            .restore
+            .borrow()
             .as_ref()
-            .filter(|b| !b.location.contains(':'))
-            .map(|b| PathBuf::from(&b.location));
-        for b in [saved, typed].into_iter().flatten() {
-            if overlaps(&dir, &b) {
+            .is_some_and(|st| Some(&st.job) != new.as_ref());
+        if other {
+            *self.ivars().restore.borrow_mut() = None;
+        }
+        *self.ivars().selected.borrow_mut() = new.clone();
+        let Some(job) = new.and_then(|id| cfg.job(&id).cloned()) else {
+            return;
+        };
+        self.with_settings(|ui| ui.fill(&job));
+        self.reset_restore_tab(&job);
+        self.refresh();
+        if self.current_tab() == TAB_RESTORE {
+            self.on_tab_selected();
+        }
+    }
+
+    /// Before switching away from a job (or closing the window): offer to
+    /// save what was typed in Settings and not saved.
+    fn leave_job(&self) {
+        let Some(job) = self.selected_job() else {
+            return;
+        };
+        let dirty = self
+            .ivars()
+            .main
+            .borrow()
+            .as_ref()
+            .is_some_and(|ui| ui.settings.is_dirty(&job));
+        if !dirty {
+            return;
+        }
+        let answer = self.alert(
+            &format!("Сохранить изменения в задании «{}»?", job.name),
+            "Изменения в настройках этого задания ещё не сохранены.",
+            &["Сохранить", "Не сохранять"],
+            NSAlertStyle::Warning,
+            None,
+        );
+        if answer == 0 {
+            self.guard(|| self.save_settings());
+        }
+    }
+
+    /// "Save" in Settings: the name and the storage (connecting to it).
+    fn save_settings(&self) -> Result<()> {
+        let Some(job) = self.selected_job() else {
+            return Ok(());
+        };
+        self.rename_job()?;
+        let storage = self
+            .ivars()
+            .main
+            .borrow()
+            .as_ref()
+            .is_some_and(|ui| ui.settings.backup_unsaved(&job));
+        if storage {
+            self.connect_backup()?;
+        }
+        self.refresh();
+        Ok(())
+    }
+
+    /// The pencil next to the job name on the Overview tab.
+    fn rename_prompt(&self) -> Result<()> {
+        let Some(job) = self.selected_job() else {
+            return Ok(());
+        };
+        let Some(name) = self.ask_text("Переименовать задание", "Новое название:", &job.name)
+        else {
+            return Ok(());
+        };
+        let name = name.trim().to_string();
+        if name.is_empty() || name == job.name {
+            return Ok(());
+        }
+        self.update_job(&job.id, |j| j.name = name.clone())?;
+        self.with_settings(|ui| ui.sync_name(&name));
+        self.refresh();
+        Ok(())
+    }
+
+    /// Asks for one line of text; None if cancelled.
+    fn ask_text(&self, title: &str, text: &str, initial: &str) -> Option<String> {
+        let mtm = self.mtm();
+        let field = NSTextField::initWithFrame(
+            NSTextField::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(280.0, 24.0)),
+        );
+        field.setStringValue(&NSString::from_str(initial));
+        if self.alert(
+            title,
+            text,
+            &["Сохранить", "Отмена"],
+            NSAlertStyle::Informational,
+            Some(&field),
+        ) != 0
+        {
+            return None;
+        }
+        Some(field.stringValue().to_string())
+    }
+
+    fn current_tab(&self) -> isize {
+        self.ivars()
+            .main
+            .borrow()
+            .as_ref()
+            .map_or(TAB_OVERVIEW, |ui| ui.current_tab())
+    }
+
+    fn on_tab_selected(&self) {
+        if self.current_tab() != TAB_RESTORE {
+            return;
+        }
+        let Some(job) = self.selected_job() else {
+            return;
+        };
+        let loaded = self
+            .ivars()
+            .restore
+            .borrow()
+            .as_ref()
+            .is_some_and(|st| st.job == job.id);
+        if job.kind == JobKind::Snapshots && job.configured() && !loaded {
+            self.guard(|| self.load_restore());
+        }
+    }
+
+    // ------------------------------------------------------------ jobs
+
+    fn add_job(&self) -> Result<()> {
+        let kind = match self.alert(
+            "Новое задание",
+            "Снапшоты — зашифрованный бэкап с историей версий: можно вернуть файл, каким он был \
+             неделю или месяц назад. Хранится в папке, на NAS или в облаке (S3, WebDAV, SFTP).\n\n\
+             Зеркало — обычная копия файлов, которую видно в Finder. Без шифрования и истории \
+             версий; удалённые в iCloud файлы уходят в архив.",
+            &["Снапшоты", "Зеркало", "Отмена"],
+            NSAlertStyle::Informational,
+            None,
+        ) {
+            0 => JobKind::Snapshots,
+            1 => JobKind::Mirror,
+            _ => return Ok(()),
+        };
+        let mut cfg = AppConfig::load()?;
+        let base = match kind {
+            JobKind::Snapshots => "Снапшоты",
+            JobKind::Mirror => "Зеркало",
+        };
+        let n = cfg.jobs.iter().filter(|j| j.kind == kind).count() + 1;
+        let name = if n == 1 {
+            base.to_string()
+        } else {
+            format!("{base} {n}")
+        };
+        cfg.jobs.push(JobCfg::new(kind, &name));
+        let row = cfg.jobs.len() - 1;
+        cfg.save()?;
+        self.refresh();
+        self.select_job_row(row);
+        if let Some(ui) = self.ivars().main.borrow().as_ref() {
+            ui.show_tab(TAB_SETTINGS);
+        }
+        Ok(())
+    }
+
+    fn remove_job(&self) -> Result<()> {
+        let Some(job) = self.selected_job() else {
+            return Ok(());
+        };
+        if self.ivars().shared.status.lock().unwrap().is_busy(&job.id) {
+            bail!(
+                "Задание «{}» сейчас выполняется или стоит в очереди. Сначала остановите его.",
+                job.name
+            );
+        }
+        let what = match job.kind {
+            JobKind::Snapshots => {
+                "Сам бэкап в хранилище не удаляется: его можно снова подключить к новому заданию."
+            }
+            JobKind::Mirror => "Папка зеркала и её файлы не удаляются.",
+        };
+        if self.alert(
+            &format!("Удалить задание «{}»?", job.name),
+            what,
+            &["Удалить", "Отмена"],
+            NSAlertStyle::Warning,
+            None,
+        ) != 0
+        {
+            return Ok(());
+        }
+        let mut cfg = AppConfig::load()?;
+        let row = cfg.jobs.iter().position(|j| j.id == job.id).unwrap_or(0);
+        cfg.jobs.retain(|j| j.id != job.id);
+        cfg.save()?;
+        History::forget(&job.id);
+        *self.ivars().selected.borrow_mut() = None;
+        if self
+            .ivars()
+            .restore
+            .borrow()
+            .as_ref()
+            .is_some_and(|st| st.job == job.id)
+        {
+            *self.ivars().restore.borrow_mut() = None;
+        }
+        self.refresh();
+        if !cfg.jobs.is_empty() {
+            self.select_job_row(row.min(cfg.jobs.len() - 1));
+        }
+        Ok(())
+    }
+
+    fn rename_job(&self) -> Result<()> {
+        let Some(id) = self.selected_id() else {
+            return Ok(());
+        };
+        let typed = match self.ivars().main.borrow().as_ref() {
+            Some(ui) => ui.settings.typed_name(),
+            None => return Ok(()),
+        };
+        let mut cfg = AppConfig::load()?;
+        let Some(job) = cfg.job_mut(&id) else {
+            return Ok(());
+        };
+        if typed.is_empty() || typed == job.name {
+            return Ok(());
+        }
+        job.name = typed.clone();
+        cfg.save()?;
+        self.with_settings(|ui| ui.mark_name_saved(&typed));
+        self.refresh();
+        Ok(())
+    }
+
+    /// Changes a job saved in the config.
+    fn update_job(&self, id: &str, f: impl FnOnce(&mut JobCfg)) -> Result<()> {
+        let mut cfg = AppConfig::load()?;
+        let job = cfg
+            .job_mut(id)
+            .ok_or_else(|| anyhow!("задание не найдено"))?;
+        f(job);
+        cfg.save()
+    }
+
+    /// Refreshes part of the Settings tab from the saved job.
+    fn refill(&self, f: impl FnOnce(&SettingsUi, &JobCfg)) {
+        if let Some(job) = self.selected_job() {
+            self.with_settings(|ui| f(ui, &job));
+        }
+        self.refresh();
+    }
+
+    /// A destination must not be another job's destination, nor inside (or
+    /// around) any folder that a job protects.
+    fn check_dest(
+        &self,
+        cfg: &AppConfig,
+        job: &JobCfg,
+        local: Option<&Path>,
+        key: &str,
+    ) -> Result<()> {
+        for other in cfg.jobs.iter().filter(|o| o.id != job.id) {
+            if other.dest_key().as_deref() == Some(key) {
+                bail!("Это место уже использует задание «{}».", other.name);
+            }
+            if let (Some(a), Some(b)) = (local, other.local_dest())
+                && overlaps(a, &b)
+            {
                 bail!(
-                    "Бэкап и зеркало должны лежать в разных папках, не вложенных друг в друга. \
-                     Папка бэкапа: {}.",
+                    "Это место пересекается с местом задания «{}» ({}): папки не должны быть вложены друг в друга.",
+                    other.name,
                     b.display()
                 );
             }
         }
-        if overlaps(&dir, &source) {
-            bail!("Папка зеркала не может быть внутри защищаемой папки iCloud (или содержать её).");
+        if let Some(a) = local {
+            for j in &cfg.jobs {
+                let src = if j.id == job.id {
+                    job.source_root()
+                } else {
+                    j.source_root()
+                };
+                if let Ok(src) = src
+                    && overlaps(a, &src)
+                {
+                    bail!(
+                        "Это место не может быть внутри защищаемой папки iCloud{} (или содержать её).",
+                        if j.id == job.id {
+                            String::new()
+                        } else {
+                            format!(" задания «{}»", j.name)
+                        }
+                    );
+                }
+            }
         }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ settings
+
+    /// Changes what a job protects. A mirror made from another folder cannot
+    /// be reused (it would look like everything was deleted), so it is unlinked.
+    fn set_source(&self, dir: Option<PathBuf>) -> Result<()> {
+        let Some(job) = self.selected_job() else {
+            return Ok(());
+        };
+        if self.ivars().shared.status.lock().unwrap().is_busy(&job.id) {
+            bail!(
+                "Задание выполняется или стоит в очереди: дождитесь окончания или остановите его."
+            );
+        }
+        let mut new = job.clone();
+        new.source = dir;
+        let source = new.source_root()?;
+        let cfg = AppConfig::load()?;
+        for j in &cfg.jobs {
+            if let Some(d) = j.local_dest()
+                && overlaps(&d, &source)
+            {
+                bail!(
+                    "Эта папка пересекается с местом хранения задания «{}» ({}).",
+                    j.name,
+                    d.display()
+                );
+            }
+        }
+        if let Some(dest) = &new.mirror
+            && let Ok(Some(s)) = mirror::load_settings(dest)
+            && s.source != source
+        {
+            self.info(
+                "Папка зеркала отключена",
+                &format!(
+                    "Папка {} содержит копию другой папки. Для новой папки выберите новое место для зеркала.",
+                    dest.display()
+                ),
+            );
+            new.mirror = None;
+        }
+        self.update_job(&job.id, |j| *j = new)?;
+        self.refill(|ui, job| {
+            ui.fill_source(job);
+            if job.kind == JobKind::Mirror {
+                ui.fill_mirror(job);
+            }
+        });
+        Ok(())
+    }
+
+    /// The repository password: from the Keychain if it opens the
+    /// repository, otherwise asked until it does (then saved). Ok(None): the
+    /// user cancelled. A wrong password is never saved.
+    fn repo_password(&self, bare: &RepoSpec) -> Result<Option<String>> {
+        let account = spec_key(bare);
+        let spec = load_secrets(bare);
+        let mut candidate = keychain_get(&account);
+        let mut note = String::new();
+        for _ in 0..5 {
+            let pw = match candidate.take() {
+                Some(p) => p,
+                None => {
+                    let text = format!(
+                        "{note}Введите пароль от бэкапа в {}. Он будет сохранён в Связке ключей.",
+                        bare.display()
+                    );
+                    match self.ask_password("Пароль бэкапа", &text, false) {
+                        Some(p) => p,
+                        None => return Ok(None),
+                    }
+                }
+            };
+            match spec.open(&pw) {
+                Ok(_) => {
+                    if keychain_get(&account).as_deref() != Some(pw.as_str()) {
+                        keychain_set(&account, &pw)?;
+                    }
+                    return Ok(Some(pw));
+                }
+                Err(e) if is_wrong_password(&e) => {
+                    note = "Пароль не подошёл. ".into();
+                }
+                Err(e) => return Err(anyhow!("Не удалось открыть бэкап: {e:#}")),
+            }
+        }
+        bail!("Пароль не подошёл.")
+    }
+
+    fn set_settings_status(&self, text: &str) {
+        self.with_settings(|ui| ui.set_status(text));
+    }
+
+    /// "Connect" in Settings: open an existing repository or create a new one.
+    fn connect_backup(&self) -> Result<()> {
+        let Some(job) = self.selected_job() else {
+            return Ok(());
+        };
+        let full = match self.ivars().main.borrow().as_ref() {
+            Some(ui) => ui.settings.read_spec()?,
+            None => return Ok(()),
+        };
+        let cfg = AppConfig::load()?;
+        let local = (!full.location.contains(':')).then(|| PathBuf::from(&full.location));
+        let bare_key = {
+            let mut b = full.clone();
+            b.options
+                .retain(|k, _| !crate::state::SECRET_KEYS.contains(&k.as_str()));
+            spec_key(&b)
+        };
+        self.check_dest(&cfg, &job, local.as_deref(), &bare_key)?;
+        self.set_settings_status("Проверяю доступ…");
+        let exists = full
+            .exists()
+            .map_err(|e| anyhow!("Не удалось связаться с хранилищем: {e:#}"))?;
+        let pw = if exists {
+            let Some(pw) = self.ask_password(
+                "Существующий бэкап",
+                "Здесь уже есть бэкап. Введите его пароль.",
+                false,
+            ) else {
+                self.set_settings_status("Отменено.");
+                return Ok(());
+            };
+            full.open(&pw).map_err(|e| {
+                if is_wrong_password(&e) {
+                    anyhow!("Пароль не подошёл.")
+                } else {
+                    anyhow!("Не удалось открыть бэкап: {e:#}")
+                }
+            })?;
+            pw
+        } else {
+            if let Some(dir) = &local
+                && !is_empty_dir(dir)?
+            {
+                // A disk or a folder with other files: offer a subfolder for the backup.
+                let sub = dir.join(BACKUP_SUBFOLDER);
+                if sub.exists() && !is_empty_dir(&sub)? {
+                    bail!(
+                        "В папке {} уже есть непустая папка «{BACKUP_SUBFOLDER}», но бэкапа в ней нет. \
+                         Выберите другую папку.",
+                        dir.display()
+                    );
+                }
+                let choice = self.alert(
+                    "В этой папке уже есть другие файлы",
+                    &format!(
+                        "Бэкап хранится в отдельной папке, чтобы не смешиваться с вашими файлами.\n\n\
+                         Создать для него папку «{BACKUP_SUBFOLDER}» внутри {}?",
+                        dir.display()
+                    ),
+                    &["Создать папку", "Выбрать другую…"],
+                    NSAlertStyle::Informational,
+                    None,
+                );
+                if choice != 0 {
+                    self.set_settings_status("Выберите другую папку для бэкапа.");
+                    return Ok(());
+                }
+                self.with_settings(|ui| ui.set_backup_folder(&sub));
+                return self.connect_backup();
+            }
+            let Some(pw) = self.ask_password(
+                "Пароль для нового бэкапа",
+                "Бэкап будет зашифрован этим паролем. Сохраните его в надёжном месте (например, в менеджере паролей): \
+                 если пароль потерять, восстановить файлы не сможет никто, включая разработчиков. \
+                 На этом Mac пароль будет храниться в Связке ключей.",
+                true,
+            ) else {
+                self.set_settings_status("Отменено.");
+                return Ok(());
+            };
+            full.init(&pw)?;
+            pw
+        };
+        let bare = store_secrets(&full)?;
+        keychain_set(&spec_key(&bare), &pw)?;
+        self.update_job(&job.id, |j| j.repo = Some(bare))?;
+        // The Restore tab showed the old storage (or nothing).
+        *self.ivars().restore.borrow_mut() = None;
+        if let Some(job) = self.selected_job() {
+            self.reset_restore_tab(&job);
+        }
+        self.refill(|ui, job| ui.fill_backup(job));
+        self.set_settings_status(if exists {
+            "Подключено к существующему бэкапу."
+        } else {
+            "Создан новый бэкап."
+        });
+        Ok(())
+    }
+
+    fn choose_mirror(&self) -> Result<()> {
+        let Some(job) = self.selected_job() else {
+            return Ok(());
+        };
+        let Some(dir) = self.choose_folder(
+            "Выберите папку для зеркала: на внешнем диске, флешке или сетевом диске. \
+             В ней появится обычная копия выбранной папки iCloud.",
+        ) else {
+            return Ok(());
+        };
+        let cfg = AppConfig::load()?;
+        self.check_dest(&cfg, &job, Some(&dir), &dir.display().to_string())?;
+        let source = job.source_root()?;
         match mirror::load_settings(&dir)? {
             Some(s) if s.source != source => {
                 bail!(
@@ -892,7 +1337,7 @@ impl Delegate {
             Some(_) => {}
             None => {
                 let Some(policy) = self.ask_policy() else {
-                    return Ok(false);
+                    return Ok(());
                 };
                 mirror::save_settings(
                     &dir,
@@ -904,171 +1349,304 @@ impl Delegate {
                 )?;
             }
         }
-        let mut cfg = AppConfig::load()?;
-        cfg.mirror = Some(dir);
-        cfg.save()?;
-        Ok(true)
-    }
-
-    fn start_mirror(&self) -> Result<()> {
-        let cfg = AppConfig::load()?;
-        let Some(dest) = cfg.mirror.clone() else {
-            self.show_settings();
-            return Ok(());
-        };
-        if mirror::load_settings(&dest)?.is_none() {
-            // Settings missing (new disk, deleted file): ask again, never guess.
-            let Some(policy) = self.ask_policy() else {
-                return Ok(());
-            };
-            let source = AppConfig::load()?.source_root()?;
-            mirror::save_settings(
-                &dest,
-                &MirrorSettings {
-                    version: 1,
-                    deleted: policy,
-                    source,
-                },
-            )?;
+        self.update_job(&job.id, |j| j.mirror = Some(dir))?;
+        if let Some(job) = self.selected_job() {
+            self.reset_restore_tab(&job);
         }
-        let source = AppConfig::load()?.source_root()?;
-        let mcfg = MirrorConfig {
-            journal: journal_path("mirror", &dest.to_string_lossy(), &source)?,
-            source,
-            dest,
-            policy: None,
-            change_policy: false,
-            parallel: 12,
-            batch_files: 300,
-            min_free: 5 * 1024 * 1024 * 1024,
-            timeout: std::time::Duration::from_secs(900),
-            dry_run: false,
-            assume_fs: None,
-        };
-        self.start_job(Job::Mirror, move |rep, cancel| {
-            let o = run_mirror(native_cloud()?, &mcfg, rep, cancel)?;
-            Ok(format!(
-                "скопировано {}, в архив {}, удалено {}{}{}",
-                o.copied,
-                o.archived,
-                o.deleted,
-                if o.problems.is_empty() {
-                    String::new()
-                } else {
-                    format!(", пропущено {}", o.problems.len())
-                },
-                if o.stopped {
-                    " (остановлено)"
-                } else {
-                    ""
-                }
-            ))
-        });
         Ok(())
     }
 
     fn change_policy(&self) -> Result<()> {
-        let cfg = AppConfig::load()?;
-        let Some(dest) = cfg.mirror.clone() else {
-            self.info(
-                "Зеркало не настроено",
-                "Сначала выберите папку для зеркала.",
-            );
+        let Some(job) = self.selected_job() else {
+            return Ok(());
+        };
+        let Some(dest) = job.mirror.clone() else {
+            self.info("Папка не выбрана", "Сначала выберите папку для зеркала.");
             return Ok(());
         };
         let Some(policy) = self.ask_policy() else {
             return Ok(());
         };
-        let source = cfg.source_root()?;
         mirror::save_settings(
             &dest,
             &MirrorSettings {
                 version: 1,
                 deleted: policy,
-                source,
+                source: job.source_root()?,
             },
         )?;
         Ok(())
     }
 
-    // ------------------------------------------------------------ restore
-
-    fn open_restore(&self) -> Result<()> {
-        let mtm = self.mtm();
+    /// Start, take out of the queue, or stop the job in that list row.
+    fn row_action_at(&self, row: isize) -> Result<()> {
         let cfg = AppConfig::load()?;
-        let Some(bare) = cfg.backup.clone() else {
-            self.info(
-                "Бэкап не настроен",
-                "Сначала подключите хранилище в настройках.",
-            );
-            self.show_settings();
+        let Some(job) = usize::try_from(row).ok().and_then(|r| cfg.jobs.get(r)) else {
             return Ok(());
         };
-        let Some(password) = self.password_for(&bare) else {
+        let shared = &self.ivars().shared;
+        let running = shared.status.lock().unwrap().running_job() == Some(job.id.as_str());
+        if running {
+            // Stop this job only; the queue goes on with the next one.
+            let n = shared.cancel.request();
+            shared.status.lock().unwrap().stop_requests = n;
+        } else {
+            let mut s = shared.status.lock().unwrap();
+            if s.queue.contains(&job.id) {
+                s.queue.retain(|q| *q != job.id);
+            } else {
+                drop(s);
+                return self.enqueue(std::slice::from_ref(&job.id));
+            }
+        }
+        self.refresh();
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ queue
+
+    /// Puts jobs at the end of the queue (skipping ones already running or queued).
+    fn enqueue(&self, ids: &[String]) -> Result<()> {
+        let cfg = AppConfig::load()?;
+        let mut added = 0;
+        {
+            let mut s = self.ivars().shared.status.lock().unwrap();
+            for id in ids {
+                let Some(job) = cfg.job(id) else { continue };
+                if !job.configured() || s.is_busy(id) {
+                    continue;
+                }
+                s.queue.push_back(id.clone());
+                added += 1;
+            }
+        }
+        if added == 0
+            && let [id] = ids
+            && let Some(job) = cfg.job(id)
+            && !job.configured()
+        {
+            self.show_main(Some(TAB_SETTINGS));
+        }
+        self.start_next_queued();
+        self.refresh();
+        Ok(())
+    }
+
+    /// Starts the next queued job if nothing is running.
+    fn start_next_queued(&self) {
+        let next = {
+            let mut s = self.ivars().shared.status.lock().unwrap();
+            if s.running.is_some() {
+                return;
+            }
+            s.queue.pop_front()
+        };
+        let Some(id) = next else { return };
+        self.guard(|| self.start_job(&id));
+    }
+
+    fn start_job(&self, id: &str) -> Result<()> {
+        let cfg = AppConfig::load()?;
+        let Some(job) = cfg.job(id).cloned() else {
+            return Ok(());
+        };
+        let root = job.source_root()?;
+        match job.kind {
+            JobKind::Snapshots => {
+                let Some(bare) = job.repo.clone() else {
+                    return Ok(());
+                };
+                let Some(pw) = self.repo_password(&bare)? else {
+                    return Ok(());
+                };
+                let spec = load_secrets(&bare);
+                let bcfg =
+                    BackupConfig::new(root.clone(), journal_path("backup", &spec.location, &root)?);
+                self.spawn(
+                    Activity::Backup,
+                    Some(job.id.clone()),
+                    move |rep, cancel| {
+                        let o = run_backup(&spec, &pw, native_cloud()?, &bcfg, rep, cancel)?;
+                        Ok(backup_summary(&o))
+                    },
+                );
+            }
+            JobKind::Mirror => {
+                let Some(dest) = job.mirror.clone() else {
+                    return Ok(());
+                };
+                if mirror::load_settings(&dest)?.is_none() {
+                    // Settings missing (new disk, deleted file): ask again, never guess.
+                    let Some(policy) = self.ask_policy() else {
+                        return Ok(());
+                    };
+                    mirror::save_settings(
+                        &dest,
+                        &MirrorSettings {
+                            version: 1,
+                            deleted: policy,
+                            source: root.clone(),
+                        },
+                    )?;
+                }
+                let mcfg = MirrorConfig {
+                    journal: journal_path("mirror", &dest.to_string_lossy(), &root)?,
+                    source: root,
+                    dest,
+                    policy: None,
+                    change_policy: false,
+                    parallel: 12,
+                    batch_files: 300,
+                    min_free: 5 * 1024 * 1024 * 1024,
+                    timeout: std::time::Duration::from_secs(900),
+                    dry_run: false,
+                    assume_fs: None,
+                };
+                self.spawn(
+                    Activity::Mirror,
+                    Some(job.id.clone()),
+                    move |rep, cancel| {
+                        let o = run_mirror(native_cloud()?, &mcfg, rep, cancel)?;
+                        Ok(format!(
+                            "скопировано {}, в архив {}, удалено {}{}{}",
+                            o.copied,
+                            o.archived,
+                            o.deleted,
+                            if o.problems.is_empty() {
+                                String::new()
+                            } else {
+                                format!(", пропущено {}", o.problems.len())
+                            },
+                            if o.stopped {
+                                " (остановлено)"
+                            } else {
+                                ""
+                            }
+                        ))
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ restore
+
+    /// Puts the Restore tab into its initial state for a job.
+    fn reset_restore_tab(&self, job: &JobCfg) {
+        let loaded = self
+            .ivars()
+            .restore
+            .borrow()
+            .as_ref()
+            .is_some_and(|st| st.job == job.id);
+        if loaded {
+            return;
+        }
+        if let Some(ui) = self.ivars().main.borrow().as_ref() {
+            match (job.kind, job.configured()) {
+                (JobKind::Mirror, true) => ui.restore.show_message(
+                    "Зеркало — это обычная копия файлов. Чтобы что-то восстановить, \
+                     откройте папку зеркала и скопируйте нужное. Удалённые в iCloud файлы \
+                     лежат там в папке «_Архив».",
+                    true,
+                    false,
+                ),
+                (_, false) => ui.restore.show_message(
+                    "Сначала настройте задание на вкладке «Настройки».",
+                    false,
+                    false,
+                ),
+                (JobKind::Snapshots, true) => ui.restore.show_message(
+                    "Нажмите «Открыть бэкап», чтобы увидеть снапшоты и выбрать, что восстановить.",
+                    false,
+                    true,
+                ),
+            }
+        }
+    }
+
+    /// Reads the snapshot list of the selected job into the Restore tab.
+    fn load_restore(&self) -> Result<()> {
+        let Some(job) = self.selected_job() else {
+            return Ok(());
+        };
+        let Some(bare) = job.repo.clone() else {
+            return Ok(());
+        };
+        let Some(password) = self.repo_password(&bare)? else {
             return Ok(());
         };
         let spec = load_secrets(&bare);
         let mut snaps: Vec<_> = spec
             .snapshots(&password)?
             .into_iter()
-            .filter(|s| s.tags.contains(ibindle_core::engine::TAG))
+            .filter(|s| ibindle_core::engine::is_ours(&s.tags))
             .collect();
         snaps.reverse();
         if snaps.is_empty() {
-            self.info("Нет снапшотов", "В этом бэкапе ещё нет ни одного снапшота.");
+            if let Some(ui) = self.ivars().main.borrow().as_ref() {
+                ui.restore.show_message(
+                    "В этом бэкапе ещё нет ни одного снапшота. Запустите задание на вкладке «Обзор».",
+                    false,
+                    true,
+                );
+            }
             return Ok(());
         }
         let labels: Vec<String> = snaps.iter().map(snapshot_label).collect();
         let ids: Vec<String> = snaps.iter().map(|s| s.id.to_string()).collect();
-        if let Some(old) = self.ivars().restore.borrow_mut().take() {
-            old.ui.window.orderOut(None);
+        if let Some(ui) = self.ivars().main.borrow().as_ref() {
+            ui.restore.set_snapshots(&labels, ids);
         }
-        let ui = crate::restore::build(mtm, self.target(), &labels, ids);
-        *self.ivars().restore.borrow_mut() = Some(RestoreState { ui, spec, password });
-        self.load_restore_tree()?;
-        if let Some(st) = self.ivars().restore.borrow().as_ref() {
-            self.present(&st.ui.window);
-        }
-        Ok(())
+        *self.ivars().restore.borrow_mut() = Some(RestoreState {
+            job: job.id.clone(),
+            spec,
+            password,
+        });
+        self.load_restore_tree()
     }
 
-    /// (Re)loads the tree for the snapshot selected in the Restore window.
+    /// (Re)loads the tree for the snapshot selected in the Restore tab.
     fn load_restore_tree(&self) -> Result<()> {
-        let (spec, password, id) = match self.ivars().restore.borrow().as_ref() {
-            Some(st) => (
-                st.spec.clone(),
-                st.password.clone(),
-                st.ui.selected_snapshot(),
-            ),
+        let (spec, password) = match self.ivars().restore.borrow().as_ref() {
+            Some(st) => (st.spec.clone(), st.password.clone()),
             None => return Ok(()),
         };
+        let id = self
+            .ivars()
+            .main
+            .borrow()
+            .as_ref()
+            .and_then(|ui| ui.restore.selected_snapshot());
         let Some(id) = id else { return Ok(()) };
         let entries = spec.list_snapshot(&password, &id)?;
-        if let Some(st) = self.ivars().restore.borrow().as_ref() {
-            st.ui.set_tree(Tree::build(&entries));
+        if let Some(ui) = self.ivars().main.borrow().as_ref() {
+            ui.restore.set_tree(Tree::build(&entries));
         }
         Ok(())
     }
 
     fn run_restore(&self) -> Result<()> {
-        let (spec, password, id, items) = match self.ivars().restore.borrow().as_ref() {
-            Some(st) => (
-                st.spec.clone(),
-                st.password.clone(),
-                st.ui.selected_snapshot(),
-                st.ui.selection(),
-            ),
+        let (job, spec, password) = match self.ivars().restore.borrow().as_ref() {
+            Some(st) => (st.job.clone(), st.spec.clone(), st.password.clone()),
             None => return Ok(()),
         };
-        let Some(snap_id) = id else { return Ok(()) };
+        let (snap, items) = match self.ivars().main.borrow().as_ref() {
+            Some(ui) => (ui.restore.selected_snapshot(), ui.restore.selection()),
+            None => return Ok(()),
+        };
+        let Some(snap_id) = snap else { return Ok(()) };
+        if self.ivars().shared.status.lock().unwrap().running.is_some() {
+            bail!(
+                "Сейчас выполняется другое задание. Восстановление можно запустить, когда оно закончится (или остановите его)."
+            );
+        }
         let Some(parent) =
             self.choose_folder("Куда восстановить? Внутри будет создана новая папка.")
         else {
             return Ok(());
         };
-        if let Some(st) = self.ivars().restore.borrow().as_ref() {
-            self.hide_window(&st.ui.window);
-        }
         let stamp = timestamp().replace(':', "-");
         let dest = parent.join(format!("iBindle — восстановлено {stamp}"));
         let what = if items.is_empty() {
@@ -1077,7 +1655,10 @@ impl Delegate {
             format!("{} элем.", items.len())
         };
         let shared = self.ivars().shared.clone();
-        self.start_job(Job::Restore, move |rep, _cancel| {
+        if let Some(ui) = self.ivars().main.borrow().as_ref() {
+            ui.show_tab(TAB_OVERVIEW);
+        }
+        self.spawn(Activity::Restore, Some(job), move |rep, _cancel| {
             rep.progress(&ibindle_core::Progress::new(
                 ibindle_core::Phase::Restoring,
                 "Восстановление…",
@@ -1092,9 +1673,10 @@ impl Delegate {
 
     // ------------------------------------------------------------ worker
 
-    fn start_job(
+    fn spawn(
         &self,
-        job: Job,
+        activity: Activity,
+        job: Option<String>,
         work: impl FnOnce(Arc<dyn Reporter>, &Cancel) -> Result<String> + Send + 'static,
     ) {
         let shared = self.ivars().shared.clone();
@@ -1104,16 +1686,29 @@ impl Delegate {
             if s.running.is_some() {
                 return;
             }
-            s.running = Some(job);
+            s.running = Some((activity, job.clone()));
             s.progress = None;
             s.stop_requests = 0;
         }
+        let name = job
+            .as_deref()
+            .and_then(|id| AppConfig::load().ok()?.job(id).map(|j| j.name.clone()))
+            .unwrap_or_default();
         thread::spawn(move || {
             let rep: Arc<dyn Reporter> = Arc::new(AppReporter {
                 shared: shared.clone(),
             });
-            rep.line(&format!("=== {job:?} started"));
+            rep.line(&format!("=== {activity:?} «{name}» started"));
+            // Keep the Mac awake while the job runs (the display may still sleep,
+            // the screen may be locked). Released when the job ends.
+            let info = NSProcessInfo::processInfo();
+            let activity_token = info.beginActivityWithOptions_reason(
+                NSActivityOptions::UserInitiated,
+                &NSString::from_str("iBindle: идёт бэкап"),
+            );
             let result = work(rep.clone(), &shared.cancel);
+            // SAFETY: the token is the one returned by beginActivity above.
+            unsafe { info.endActivity(&activity_token) };
             let ok = result.is_ok();
             let summary = match result {
                 Ok(s) => s,
@@ -1133,14 +1728,16 @@ impl Delegate {
                     m
                 }
             };
-            rep.line(&format!("=== {job:?} finished: {summary}"));
+            rep.line(&format!("=== {activity:?} «{name}» finished: {summary}"));
+            if activity != Activity::Restore
+                && let Some(id) = &job
+            {
+                History::record(id, ok, &summary);
+            }
             let mut s = shared.status.lock().unwrap();
             s.running = None;
             s.progress = None;
             s.stop_requests = 0;
-            if job != Job::Restore {
-                History::record(job, ok, &summary);
-            }
         });
         self.refresh();
     }
@@ -1296,4 +1893,76 @@ fn set_icon(item: &NSMenuItem, symbol: &str) {
         // SAFETY: the property is an NSInteger enum (AppKit NSMenuItem.h, macOS 27).
         let _: () = unsafe { msg_send![item, setPreferredImageVisibility: 1 as NSInteger] };
     }
+}
+
+/// Subfolder created for the backup when the chosen folder already has other files.
+const BACKUP_SUBFOLDER: &str = "iBindle Backup";
+
+/// True if the folder is missing or holds nothing but Finder's .DS_Store.
+fn is_empty_dir(dir: &Path) -> Result<bool> {
+    if !dir.exists() {
+        return Ok(true);
+    }
+    Ok(!std::fs::read_dir(dir)?
+        .flatten()
+        .any(|e| e.file_name() != ".DS_Store"))
+}
+
+/// Shows a file or folder selected in Finder.
+fn reveal(p: &Path) {
+    let url = NSURL::fileURLWithPath(&NSString::from_str(&p.to_string_lossy()));
+    NSWorkspace::sharedWorkspace()
+        .activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[url]));
+}
+
+/// A text stand-in for the status SF Symbols, for table cells.
+fn symbol_char(symbol: &str) -> &'static str {
+    match symbol {
+        "checkmark.circle" => "✓",
+        "exclamationmark.triangle" => "⚠︎",
+        "arrow.triangle.2.circlepath" => "⟳",
+        "hourglass" => "⏳",
+        "gearshape" => "⚙︎",
+        "clock" => "◷",
+        _ => "•",
+    }
+}
+
+/// Where a job's data goes, for people.
+fn dest_text(job: &JobCfg) -> String {
+    match job.kind {
+        JobKind::Snapshots => job
+            .repo
+            .as_ref()
+            .map_or("не настроено".into(), |r| r.display()),
+        JobKind::Mirror => job.mirror.as_deref().map_or("не настроено".into(), |p| {
+            p.display().to_string()
+        }),
+    }
+}
+
+/// One line about a finished backup, for the menu and the job list.
+fn backup_summary(o: &ibindle_core::BackupOutcome) -> String {
+    if o.complete {
+        "завершён".to_string()
+    } else if o.failed > 0 {
+        let mut s = format!(
+            "почти готово: не скачалось из iCloud файлов: {}, повторим при следующем запуске",
+            o.failed
+        );
+        if o.remaining_files > 0 {
+            s.push_str(&format!("; ещё осталось {}", o.remaining_files));
+        }
+        s
+    } else if o.remaining_files > 0 {
+        format!("сохранён частично, осталось {} файлов", o.remaining_files)
+    } else {
+        "сохранён частично (остановлено)".to_string()
+    }
+}
+
+/// True if opening a repository failed because of the password.
+fn is_wrong_password(e: &anyhow::Error) -> bool {
+    let text = format!("{e:#}").to_lowercase();
+    text.contains("credentials") || text.contains("password")
 }

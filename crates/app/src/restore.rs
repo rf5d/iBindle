@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The Restore window: pick a snapshot, browse its files and folders in a
-//! Finder-like tree, select what to bring back.
+//! The "Восстановление" tab of a job: pick a snapshot, browse its files and
+//! folders in a Finder-like tree, select what to bring back.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -10,18 +10,16 @@ use ibindle_core::repo::SnapEntry;
 use ibindle_core::util::human;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{AllocAnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSBackingStoreType, NSBorderType, NSButton, NSCellImagePosition,
-    NSColor, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage,
-    NSImageSymbolConfiguration, NSLayoutAttribute, NSLayoutConstraintOrientation, NSOutlineView,
+    NSAutoresizingMaskOptions, NSBorderType, NSButton, NSCellImagePosition, NSColor, NSFont,
+    NSImage, NSLayoutAttribute, NSLayoutConstraintOrientation, NSOutlineView,
     NSOutlineViewDataSource, NSPopUpButton, NSScrollView, NSStackView, NSTableColumn,
     NSTableViewColumnAutoresizingStyle, NSTextField, NSUserInterfaceLayoutOrientation, NSView,
-    NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary,
-    NSEdgeInsets, NSInteger, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
+    MainThreadMarker, NSEdgeInsets, NSInteger, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
+    NSString,
 };
 
 /// Snapshot contents arranged as a tree. Every item handed to the outline
@@ -177,13 +175,22 @@ impl SnapshotSource {
 }
 
 pub struct RestoreUi {
-    pub window: Retained<NSWindow>,
+    pub view: Retained<NSView>,
     pub popup: Retained<NSPopUpButton>,
     pub outline: Retained<NSOutlineView>,
     pub source: Retained<SnapshotSource>,
     pub summary: Retained<NSTextField>,
     /// Snapshot ids in the popup's order (newest first).
-    pub snapshot_ids: Vec<String>,
+    snapshot_ids: RefCell<Vec<String>>,
+    /// The snapshot browser (hidden for mirror jobs and when nothing is loaded).
+    browser: Retained<NSView>,
+    /// The message layer shown instead of the browser.
+    message_view: Retained<NSView>,
+    /// Shown instead of the browser: what to do.
+    message: Retained<NSTextField>,
+    /// "Показать в Finder" for mirror jobs, "Открыть бэкап" for snapshot jobs.
+    reveal: Retained<NSButton>,
+    load: Retained<NSButton>,
 }
 
 fn button(
@@ -214,45 +221,6 @@ pub(crate) fn add_icon(b: &NSButton, symbol: &str) {
     }
 }
 
-/// Large push button with a coloured bezel, white bold title and a white
-/// SF Symbol icon. (contentTintColor alone does not recolour the title of a
-/// bezel-coloured push button, so the title is an attributed string.)
-pub(crate) fn style_button(b: &NSButton, symbol: &str, color: &NSColor) {
-    b.setBezelColor(Some(color));
-    let white = NSColor::whiteColor();
-    // Exactly the default push-button font, so both buttons' titles line up.
-    let font = NSFont::systemFontOfSize(NSFont::systemFontSize());
-    // SAFETY: reading immutable AppKit constants.
-    let (fg_key, font_key) = unsafe { (NSForegroundColorAttributeName, NSFontAttributeName) };
-    let attrs = NSDictionary::<NSAttributedStringKey, AnyObject>::from_slices(
-        &[fg_key, font_key],
-        &[&*white as &AnyObject, &*font as &AnyObject],
-    );
-    // SAFETY: attribute values have the types AppKit expects (NSColor, NSFont).
-    let title = unsafe {
-        NSAttributedString::initWithString_attributes(
-            NSAttributedString::alloc(),
-            &b.title(),
-            Some(&attrs),
-        )
-    };
-    b.setAttributedTitle(&title);
-    // Palette (not hierarchical) colouring: the glyph is solid white.
-    let config =
-        NSImageSymbolConfiguration::configurationWithPaletteColors(&NSArray::from_slice(&[
-            &*white,
-        ]));
-    if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-        &NSString::from_str(symbol),
-        None,
-    )
-    .and_then(|i| i.imageWithSymbolConfiguration(&config))
-    {
-        b.setImage(Some(&img));
-        b.setImagePosition(NSCellImagePosition::ImageLeading);
-    }
-}
-
 fn hstack(mtm: MainThreadMarker, views: &[&NSView]) -> Retained<NSStackView> {
     let s = NSStackView::new(mtm);
     s.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
@@ -263,20 +231,12 @@ fn hstack(mtm: MainThreadMarker, views: &[&NSView]) -> Retained<NSStackView> {
     s
 }
 
-pub fn build(
-    mtm: MainThreadMarker,
-    target: &AnyObject,
-    labels: &[String],
-    ids: Vec<String>,
-) -> RestoreUi {
+pub fn build(mtm: MainThreadMarker, target: &AnyObject) -> RestoreUi {
     let popup = NSPopUpButton::initWithFrame_pullsDown(
         NSPopUpButton::alloc(mtm),
         NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(460.0, 26.0)),
         false,
     );
-    for l in labels {
-        popup.addItemWithTitle(&NSString::from_str(l));
-    }
     // SAFETY: the delegate implements restoreSnapshotChanged:.
     unsafe {
         popup.setTarget(Some(target));
@@ -337,6 +297,8 @@ pub fn build(
         .heightAnchor()
         .constraintGreaterThanOrEqualToConstant(300.0)
         .setActive(true);
+    // The file tree takes all the height the tab has.
+    scroll.setContentHuggingPriority_forOrientation(1.0, NSLayoutConstraintOrientation::Vertical);
 
     let hint = NSTextField::wrappingLabelWithString(
         &NSString::from_str(
@@ -347,9 +309,10 @@ pub fn build(
     );
     hint.setTextColor(Some(&NSColor::labelColor()));
     hint.setFont(Some(&NSFont::systemFontOfSize(15.0)));
-    hint.setPreferredMaxLayoutWidth(720.0);
+    hint.setPreferredMaxLayoutWidth(0.0);
     let summary = NSTextField::labelWithString(&NSString::from_str(""), mtm);
     summary.setFont(Some(&NSFont::boldSystemFontOfSize(13.0)));
+    let hint_view: Retained<NSView> = Retained::into_super(Retained::into_super(hint));
     let contents_title =
         NSTextField::labelWithString(&NSString::from_str("Что содержится в этом бэкапе:"), mtm);
     contents_title.setFont(Some(&NSFont::boldSystemFontOfSize(13.0)));
@@ -359,68 +322,99 @@ pub fn build(
     restore.setKeyEquivalent(&NSString::from_str("\r"));
     // Default button: macOS draws it blue (Enter presses it).
     add_icon(&restore, "clock.arrow.circlepath");
-    // Burgundy "Close" with a cross.
-    let close = button(mtm, "Закрыть", target, sel!(restoreCancel:));
-    close.setKeyEquivalent(&NSString::from_str("\u{1b}"));
-    style_button(
-        &close,
-        "xmark",
-        &NSColor::colorWithSRGBRed_green_blue_alpha(0.55, 0.09, 0.15, 1.0),
-    );
-    let buttons = hstack(mtm, &[&close, &restore]);
+    let buttons = hstack(mtm, &[&restore]);
 
-    let content = NSStackView::new(mtm);
-    content.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
-    content.setAlignment(NSLayoutAttribute::Leading);
-    content.setSpacing(10.0);
-    content.setEdgeInsets(NSEdgeInsets {
-        top: 20.0,
-        left: 20.0,
-        bottom: 20.0,
-        right: 20.0,
-    });
-    for v in [
-        &*top as &NSView,
+    let message = NSTextField::wrappingLabelWithString(&NSString::from_str(""), mtm);
+    message.setFont(Some(&NSFont::systemFontOfSize(14.0)));
+    message.setPreferredMaxLayoutWidth(0.0);
+    let reveal = button(mtm, "Показать в Finder", target, sel!(restoreRevealMirror:));
+    add_icon(&reveal, "folder");
+    let load = button(mtm, "Открыть бэкап…", target, sel!(restoreLoad:));
+    add_icon(&load, "lock.open");
+
+    let column = |views: &[&NSView]| {
+        let c = NSStackView::new(mtm);
+        c.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
+        c.setAlignment(NSLayoutAttribute::Leading);
+        c.setSpacing(10.0);
+        c.setEdgeInsets(NSEdgeInsets {
+            top: 16.0,
+            left: 16.0,
+            bottom: 16.0,
+            right: 16.0,
+        });
+        for v in views {
+            c.addArrangedSubview(v);
+        }
+        c
+    };
+    // Two layers in the same place: a message (top-aligned) or the browser
+    // (full height, the file tree stretches).
+    let message_view = column(&[&message, &hstack(mtm, &[&reveal, &load])]);
+    let browser = column(&[
+        &top,
         &contents_title,
         &scroll,
-        &hint,
+        &hint_view,
         &summary,
         &buttons,
+    ]);
+    for (w, c) in [
+        (&*message as &NSView, &message_view),
+        (&*scroll as &NSView, &browser),
+        (&hint_view, &browser),
     ] {
-        content.addArrangedSubview(v);
+        w.widthAnchor()
+            .constraintEqualToAnchor_constant(&c.widthAnchor(), -32.0)
+            .setActive(true);
     }
-    scroll
-        .widthAnchor()
-        .constraintEqualToAnchor_constant(&content.widthAnchor(), -40.0)
-        .setActive(true);
+    let holder = NSView::new(mtm);
+    crate::window::fill(&holder, &browser);
+    let message_view: Retained<NSView> = Retained::into_super(message_view);
+    let pinned_message = crate::window::pinned(mtm, &message_view, false);
+    crate::window::fill(&holder, &pinned_message);
 
-    // SAFETY: we keep the window alive ourselves (released-when-closed is off).
-    let window = unsafe {
-        NSWindow::initWithContentRect_styleMask_backing_defer(
-            NSWindow::alloc(mtm),
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(780.0, 560.0)),
-            NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Resizable,
-            NSBackingStoreType::Buffered,
-            false,
-        )
-    };
-    // SAFETY: the window is owned by the delegate's ivars.
-    unsafe { window.setReleasedWhenClosed(false) };
-    window.setTitle(&NSString::from_str("Восстановление из бэкапа"));
-    window.setContentView(Some(&content));
-    window.setContentMinSize(NSSize::new(600.0, 420.0));
-
-    RestoreUi {
-        window,
+    let ui = RestoreUi {
+        view: holder,
         popup,
         outline,
         source,
         summary,
-        snapshot_ids: ids,
-    }
+        snapshot_ids: RefCell::new(vec![]),
+        browser: Retained::into_super(browser),
+        message_view: pinned_message,
+        message,
+        reveal,
+        load,
+    };
+    ui.show_message("", false, false);
+    ui
 }
 
 impl RestoreUi {
+    /// Hides the browser and shows a message (with the given buttons).
+    pub fn show_message(&self, text: &str, reveal: bool, load: bool) {
+        self.browser.setHidden(true);
+        self.message_view.setHidden(false);
+        self.message.setStringValue(&NSString::from_str(text));
+        self.message.setHidden(text.is_empty());
+        self.reveal.setHidden(!reveal);
+        self.load.setHidden(!load);
+    }
+
+    /// Fills the snapshot list (newest first) and shows the browser.
+    pub fn set_snapshots(&self, labels: &[String], ids: Vec<String>) {
+        self.popup.removeAllItems();
+        for l in labels {
+            self.popup.addItemWithTitle(&NSString::from_str(l));
+        }
+        *self.snapshot_ids.borrow_mut() = ids;
+        *self.source.ivars().borrow_mut() = Tree::default();
+        self.outline.reloadData();
+        self.message_view.setHidden(true);
+        self.browser.setHidden(false);
+    }
+
     pub fn set_tree(&self, tree: Tree) {
         let (files, bytes) = tree.total();
         *self.source.ivars().borrow_mut() = tree;
@@ -434,7 +428,7 @@ impl RestoreUi {
     pub fn selected_snapshot(&self) -> Option<String> {
         let i = self.popup.indexOfSelectedItem();
         (i >= 0)
-            .then(|| self.snapshot_ids.get(i as usize).cloned())
+            .then(|| self.snapshot_ids.borrow().get(i as usize).cloned())
             .flatten()
     }
 
