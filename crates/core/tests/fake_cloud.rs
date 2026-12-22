@@ -349,3 +349,51 @@ fn locks_are_exclusive() {
     assert!(ProcessLock::try_acquire(&path, "test").is_ok());
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn mirror_never_goes_over_foreign_files_or_a_repository() {
+    let env = Env::new("guard");
+    let policy = Some(DeletedPolicy::Delete);
+
+    // A new mirror into a folder with other files: refused, nothing touched.
+    let dest = env.dir.join("busy");
+    fs::create_dir_all(&dest).unwrap();
+    fs::write(dest.join("my-notes.txt"), "keep me").unwrap();
+    let err = run_mirror(
+        env.cloud(),
+        &mirror_cfg(&env, &dest, policy),
+        Arc::new(Quiet),
+        &Cancel::default(),
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("not empty"), "{err:#}");
+    assert_eq!(
+        fs::read_to_string(dest.join("my-notes.txt")).unwrap(),
+        "keep me"
+    );
+
+    // An existing mirror that has a snapshot repository inside: refused.
+    let dest = env.dir.join("mirror");
+    fs::create_dir_all(&dest).unwrap();
+    run_mirror(
+        env.cloud(),
+        &mirror_cfg(&env, &dest, policy),
+        Arc::new(Quiet),
+        &Cancel::default(),
+    )
+    .unwrap();
+    let repo = dest.join("repo");
+    fs::create_dir_all(repo.join("keys")).unwrap();
+    fs::write(repo.join("config"), "x").unwrap();
+    fs::write(repo.join("keys").join("abc123"), "x").unwrap();
+    assert!(ibindle_core::mirror::has_repository(&dest));
+    let err = run_mirror(
+        env.cloud(),
+        &mirror_cfg(&env, &dest, None),
+        Arc::new(Quiet),
+        &Cancel::default(),
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("snapshot backup"), "{err:#}");
+    assert!(repo.join("config").exists());
+}

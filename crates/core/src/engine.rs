@@ -460,7 +460,7 @@ pub fn run_backup(
             "Waiting for {waiting} files to be evicted back to iCloud…"
         ));
     }
-    let not_evicted = evictor.finish();
+    let not_evicted = evictor.finish(!cancel.requested());
     out.evict_failures = not_evicted.len() as u64;
     if result.is_ok() || !cancel.abort() {
         // Files still downloaded stay in the journal: the next run evicts them.

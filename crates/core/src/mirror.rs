@@ -22,7 +22,19 @@ use crate::report::{Cancel, Phase, Progress, Reporter};
 use crate::util::{FsKind, free_space, fs_kind, human, human_duration};
 
 /// Folder inside the destination that holds removed and replaced files.
-pub const ARCHIVE_DIR: &str = "_Архив";
+pub const ARCHIVE_DIR: &str = "_Archive";
+/// The archive folder's name in mirrors made before v0.4 (kept if it exists).
+pub const LEGACY_ARCHIVE_DIR: &str = "_Архив";
+
+/// The archive folder of a mirror: the old-named one if the mirror has it.
+pub fn archive_dir(dest: &Path) -> PathBuf {
+    let old = dest.join(LEGACY_ARCHIVE_DIR);
+    if old.is_dir() {
+        old
+    } else {
+        dest.join(ARCHIVE_DIR)
+    }
+}
 /// Folder inside the destination with our settings.
 pub const META_DIR: &str = ".ibindle";
 /// The same folder under the project's old name; renamed to META_DIR on first use.
@@ -42,9 +54,9 @@ const SETTINGS_FILE: &str = "mirror.json";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DeletedPolicy {
-    /// Move removed/replaced files to `_Архив/<date>/`, delete them after `days`.
+    /// Move removed/replaced files to `_Archive/<date>/`, delete them after `days`.
     Archive { days: u32 },
-    /// Move removed/replaced files to `_Архив/<date>/` and never delete them.
+    /// Move removed/replaced files to `_Archive/<date>/` and never delete them.
     Keep,
     /// Delete removed files and overwrite replaced ones immediately.
     Delete,
@@ -60,7 +72,24 @@ impl DeletedPolicy {
     }
 }
 
-/// Shown before the user picks a policy (CLI and app).
+/// Shown before the user picks a policy (the command-line tool).
+pub const POLICY_EXPLANATION_EN: &str = "\
+What should happen to files that disappear from iCloud or are overwritten there?
+
+The mirror follows iCloud. If you (or someone with access to your iCloud, or a sync
+glitch) delete a file in iCloud, it disappears from the copy on the next run too. Then
+the copy no longer protects against deletion, which is the main reason to back up.
+
+Options:
+  • Archive for N days (recommended). Deleted files and old versions of overwritten
+    ones are moved to \"_Archive/<date>/\" inside the copy and removed for good after
+    N days. You have N days to notice a mistake.
+  • Keep forever. The same, but the archive is never cleaned up. The safest choice;
+    the copy keeps growing.
+  • Delete right away. The copy is exactly like iCloud. An accidental deletion in
+    iCloud destroys the copy on the next run as well.";
+
+/// The same in Russian (the app shows the one for the system language).
 pub const POLICY_EXPLANATION: &str = "\
 Что делать с файлами, которые исчезли из iCloud или были там перезаписаны?
 
@@ -71,7 +100,7 @@ pub const POLICY_EXPLANATION: &str = "\
 
 Варианты:
   • Архив на N дней (рекомендуется). Удалённые и старые версии перезаписанных
-    файлов переносятся в папку «_Архив/<дата>/» внутри копии и окончательно
+    файлов переносятся в папку «_Archive/<дата>/» внутри копии и окончательно
     удаляются через N дней. У вас есть N дней, чтобы заметить ошибку.
   • Хранить всегда. То же, но архив никогда не очищается. Самый безопасный
     вариант; место на диске со временем растёт.
@@ -145,6 +174,13 @@ pub struct MirrorOutcome {
     pub problems: Vec<(PathBuf, String)>,
     pub failed: Vec<(PathBuf, String)>,
     pub stopped: bool,
+    /// Files (and their bytes) of this run not copied: left after a stop, or
+    /// failed to download.
+    pub not_copied: u64,
+    pub not_copied_bytes: u64,
+    /// Files the copy should hold (the source minus skipped items): with
+    /// `not_copied`, how complete the copy is after this run.
+    pub source_files: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -195,7 +231,7 @@ fn today() -> String {
 }
 
 fn is_ours(rel: &Path) -> bool {
-    matches!(rel.components().next(), Some(c) if c.as_os_str() == ARCHIVE_DIR || (c.as_os_str() == META_DIR || c.as_os_str() == LEGACY_META_DIR))
+    matches!(rel.components().next(), Some(c) if [ARCHIVE_DIR, LEGACY_ARCHIVE_DIR, META_DIR, LEGACY_META_DIR].iter().any(|n| c.as_os_str() == *n))
 }
 
 /// Lists regular files under `root` (lstat only, never downloads).
@@ -237,7 +273,7 @@ fn walk_files(
 
 /// Moves `dest/rel` into the archive (keeping its folder structure).
 fn archive_file(dest: &Path, rel: &Path, day: &str) -> Result<()> {
-    let target = dest.join(ARCHIVE_DIR).join(day).join(rel);
+    let target = archive_dir(dest).join(day).join(rel);
     fs::create_dir_all(target.parent().unwrap())?;
     let target = if target.exists() {
         // Same file archived twice on one day: keep both.
@@ -308,6 +344,20 @@ pub fn run_mirror(
 
     // ---- policy: must be an explicit, stored choice
     let stored = load_settings(&dest)?;
+    // A new mirror only goes into an empty folder: files already there are
+    // not in iCloud and would be archived or deleted as "gone".
+    if stored.is_none() {
+        let foreign = fs::read_dir(&dest)?
+            .flatten()
+            .any(|e| e.file_name() != ".DS_Store" && e.file_name() != META_DIR);
+        if foreign {
+            bail!(
+                "{} is not empty and is not a mirror yet; choose an empty folder (or a new subfolder) \
+                 so that files already there are not archived or deleted",
+                dest.display()
+            );
+        }
+    }
     let policy = match (&stored, cfg.policy) {
         (None, None) => return Err(anyhow!(PolicyRequired)),
         (None, Some(p)) => p,
@@ -379,6 +429,15 @@ pub fn run_mirror(
     ));
     let (src_files, src_dirs) = walk_files(&source, Some(cloud.as_ref()))?;
     let (dst_files, dst_dirs) = walk_files(&dest, None)?;
+    // Never mirror over a snapshot repository (restic format): its files are
+    // not in iCloud, so the mirror would archive/delete them and destroy it.
+    if let Some(repo) = find_repository(&dst_files) {
+        bail!(
+            "the destination contains a snapshot backup (repository at {}); \
+             a mirror there would archive or delete it. Choose another (empty) folder for the mirror.",
+            dest.join(repo).display()
+        );
+    }
 
     let mut out = MirrorOutcome::default();
 
@@ -444,6 +503,7 @@ pub fn run_mirror(
         })
         .map(|(r, f)| (r.clone(), f.clone()))
         .collect();
+    out.source_files = src_files.keys().filter(|rel| !skipped(rel)).count() as u64;
     to_copy.sort_by(|a, b| a.1.size.cmp(&b.1.size).then_with(|| a.0.cmp(&b.0)));
     let mut to_remove: Vec<PathBuf> = dst_files
         .keys()
@@ -634,6 +694,8 @@ pub fn run_mirror(
         ));
     }
     out.stopped = cancel.requested();
+    out.not_copied = total_files.saturating_sub(out.copied);
+    out.not_copied_bytes = copy_bytes.saturating_sub(out.copied_bytes);
 
     // ---- files gone from iCloud (only after a full, uninterrupted pass)
     if !out.stopped {
@@ -669,7 +731,7 @@ pub fn run_mirror(
         Phase::Finishing,
         "Returning downloaded files to iCloud",
     ));
-    let not_evicted = evictor.finish();
+    let not_evicted = evictor.finish(!cancel.requested());
     let evict_failures = not_evicted.len();
     // Files still downloaded stay in the journal: the next run evicts them.
     write_journal(&cfg.journal, &not_evicted)?;
@@ -708,6 +770,36 @@ pub fn run_mirror(
     Ok(out)
 }
 
+/// A restic repository inside a folder listing: a `config` file next to a
+/// `keys` folder holding key files. Returns the repository's relative path.
+pub fn find_repository<V>(files: &HashMap<PathBuf, V>) -> Option<PathBuf> {
+    files.keys().find_map(|rel| {
+        let keys = rel.parent()?;
+        if keys.file_name()? != "keys" {
+            return None;
+        }
+        let repo = keys.parent()?;
+        files
+            .contains_key(&repo.join("config"))
+            .then(|| repo.to_path_buf())
+    })
+}
+
+/// True if `dir` (on disk) is or contains a restic repository at its top level
+/// or one level down.
+pub fn has_repository(dir: &Path) -> bool {
+    let is_repo = |d: &Path| d.join("config").is_file() && d.join("keys").is_dir();
+    if is_repo(dir) {
+        return true;
+    }
+    fs::read_dir(dir)
+        .map(|it| {
+            it.flatten()
+                .any(|e| e.path().is_dir() && is_repo(&e.path()))
+        })
+        .unwrap_or(false)
+}
+
 /// What the last mirror run into a destination did (stored in the destination,
 /// so the app can show it whether the run came from the app or the terminal).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -743,7 +835,7 @@ pub fn load_last_run(dest: &Path) -> Option<LastRun> {
 
 /// Deletes archive day folders older than `days`. Returns how many.
 fn purge_archive(dest: &Path, days: u32) -> Result<u64> {
-    let dir = dest.join(ARCHIVE_DIR);
+    let dir = archive_dir(dest);
     let Ok(rd) = fs::read_dir(&dir) else {
         return Ok(0);
     };

@@ -1,20 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The main window: the list of jobs on the left, the selected job on the
-//! right with three tabs: «Обзор» (status, run/stop), «Настройки» and
-//! «Восстановление».
+//! The main window: a sidebar with the jobs on the left (icon, name, status
+//! and a start/stop button per row), the selected job on the right with three
+//! tabs: «Обзор» (status, run/stop), «Настройки» and «Восстановление».
 
+use crate::i18n::t;
 use std::cell::RefCell;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{AllocAnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSBackingStoreType, NSBorderType, NSButton, NSColor, NSControlTextEditingDelegate, NSFont,
-    NSLayoutAttribute, NSLayoutConstraintOrientation, NSLineBreakMode, NSProgressIndicator,
-    NSProgressIndicatorStyle, NSScrollView, NSStackView, NSTabView, NSTabViewItem, NSTableCellView,
-    NSTableColumn, NSTableColumnResizingOptions, NSTableView, NSTableViewColumnAutoresizingStyle,
-    NSTableViewDataSource, NSTableViewDelegate, NSTextField, NSUserInterfaceLayoutOrientation,
-    NSView, NSWindow, NSWindowStyleMask,
+    NSAutoresizingMaskOptions, NSBackingStoreType, NSBezelStyle, NSBorderType, NSButton, NSColor,
+    NSControlTextEditingDelegate, NSFont, NSImage, NSImageView, NSLayoutAttribute,
+    NSLayoutConstraintOrientation, NSLineBreakMode, NSProgressIndicator, NSProgressIndicatorStyle,
+    NSScrollView, NSStackView, NSTabView, NSTabViewItem, NSTableCellView, NSTableColumn,
+    NSTableColumnResizingOptions, NSTableView, NSTableViewColumnAutoresizingStyle,
+    NSTableViewDataSource, NSTableViewDelegate, NSTableViewStyle, NSTextField,
+    NSUserInterfaceLayoutOrientation, NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{
     MainThreadMarker, NSEdgeInsets, NSIndexSet, NSInteger, NSObject, NSObjectProtocol, NSPoint,
@@ -23,6 +25,15 @@ use objc2_foundation::{
 
 use crate::restore::{RestoreUi, add_icon};
 use crate::settings::SettingsUi;
+
+/// Width of the job sidebar.
+const SIDEBAR_W: f64 = 280.0;
+/// Width of the status text in a list row (sidebar minus icon, button, gaps).
+const STATUS_W: f64 = 190.0;
+/// Outer margin of the window content.
+const MARGIN: f64 = 16.0;
+const WINDOW_W: f64 = 980.0;
+const WINDOW_H: f64 = 600.0;
 
 /// What the row's button does.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -43,7 +54,72 @@ pub enum RowState {
 pub struct Row {
     pub name: String,
     pub status: String,
+    /// SF Symbol for the status.
+    pub symbol: &'static str,
     pub state: RowState,
+}
+
+/// An SF Symbol image view, tinted by what the symbol means.
+pub fn status_icon(mtm: MainThreadMarker, symbol: &str) -> Retained<NSImageView> {
+    let v = NSImageView::new(mtm);
+    set_status_icon(&v, symbol);
+    v.widthAnchor()
+        .constraintEqualToConstant(16.0)
+        .setActive(true);
+    v.heightAnchor()
+        .constraintEqualToConstant(16.0)
+        .setActive(true);
+    v
+}
+
+// NSSymbolRotateEffect lives in the Symbols framework (macOS 14+).
+#[link(name = "Symbols", kind = "framework")]
+unsafe extern "C" {}
+
+/// Spins an SF Symbol image view continuously (macOS 15+; elsewhere nothing).
+pub fn spin(v: &NSImageView) {
+    let (Some(effect_class), Some(options_class)) = (
+        objc2::runtime::AnyClass::get(c"NSSymbolRotateEffect"),
+        objc2::runtime::AnyClass::get(c"NSSymbolEffectOptions"),
+    ) else {
+        return;
+    };
+    // SAFETY: class methods documented for these classes; addSymbolEffect is
+    // available on NSImageView since macOS 14 (checked by respondsToSelector).
+    unsafe {
+        let ok: bool = msg_send![v, respondsToSelector: sel!(addSymbolEffect:options:animated:)];
+        let ok_effect: bool =
+            msg_send![effect_class, respondsToSelector: sel!(rotateClockwiseEffect)];
+        let ok_options: bool =
+            msg_send![options_class, respondsToSelector: sel!(optionsWithRepeating)];
+        if !(ok && ok_effect && ok_options) {
+            return;
+        }
+        let effect: Option<Retained<AnyObject>> = msg_send![effect_class, rotateClockwiseEffect];
+        let options: Option<Retained<AnyObject>> = msg_send![options_class, optionsWithRepeating];
+        if let (Some(effect), Some(options)) = (effect, options) {
+            let _: () = msg_send![v, addSymbolEffect: &*effect, options: &*options, animated: true];
+        }
+    }
+}
+
+pub fn set_status_icon(v: &NSImageView, symbol: &str) {
+    let img = (!symbol.is_empty())
+        .then(|| {
+            NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &NSString::from_str(symbol),
+                None,
+            )
+        })
+        .flatten();
+    v.setImage(img.as_deref());
+    let color = match symbol {
+        "checkmark.circle" => NSColor::systemGreenColor(),
+        "exclamationmark.triangle" => NSColor::systemOrangeColor(),
+        "arrow.triangle.2.circlepath" | "hourglass" => NSColor::systemBlueColor(),
+        _ => NSColor::secondaryLabelColor(),
+    };
+    v.setContentTintColor(Some(&color));
 }
 
 #[derive(Default)]
@@ -51,6 +127,9 @@ pub struct JobListIvars {
     rows: RefCell<Vec<Row>>,
     /// Receives the row buttons' `rowAction:` (the app delegate).
     target: RefCell<Option<Retained<AnyObject>>>,
+    /// The status label of each row's cell, to update it in place (a reload
+    /// would rebuild the cells and restart the spinning icon every second).
+    status_labels: RefCell<std::collections::HashMap<NSInteger, Retained<NSTextField>>>,
 }
 
 define_class!(
@@ -80,10 +159,10 @@ define_class!(
         fn view_for(
             &self,
             _tv: &NSTableView,
-            column: Option<&NSTableColumn>,
+            _column: Option<&NSTableColumn>,
             row: NSInteger,
         ) -> Option<Retained<NSView>> {
-            self.cell_view(column, row)
+            self.cell_view(row)
         }
     }
 );
@@ -99,30 +178,54 @@ impl JobList {
         unsafe { msg_send![super(this), init] }
     }
 
-    /// A cell: its content vertically centred, with some room at the sides.
-    fn cell_view(
-        &self,
-        column: Option<&NSTableColumn>,
-        row: NSInteger,
-    ) -> Option<Retained<NSView>> {
+    /// A row: status icon, name over status, and the start/stop button.
+    fn cell_view(&self, row: NSInteger) -> Option<Retained<NSView>> {
         let mtm = self.mtm();
-        let rows = self.ivars().rows.borrow();
-        let r = rows.get(usize::try_from(row).ok()?)?.clone();
-        drop(rows);
-        let col = column
-            .map(|c| c.identifier().to_string())
-            .unwrap_or_default();
+        let r = self
+            .ivars()
+            .rows
+            .borrow()
+            .get(usize::try_from(row).ok()?)?
+            .clone();
         let cell = NSTableCellView::new(mtm);
-        let content: Retained<NSView> = match col.as_str() {
-            "action" => {
-                let (symbol, tip) = match r.state {
-                    RowState::Unconfigured => return Some(Retained::into_super(cell)),
-                    RowState::Idle => ("play.fill", "Запустить"),
-                    RowState::Queued => ("xmark.circle", "Убрать из очереди"),
+
+        let icon = status_icon(mtm, r.symbol);
+        let name = label(mtm, &r.name);
+        name.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        // The status is shown in full, on as many lines as it needs.
+        let status = NSTextField::wrappingLabelWithString(&NSString::from_str(&r.status), mtm);
+        status.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        status.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        status.setPreferredMaxLayoutWidth(STATUS_W);
+        status
+            .widthAnchor()
+            .constraintLessThanOrEqualToConstant(STATUS_W)
+            .setActive(true);
+        name.setContentCompressionResistancePriority_forOrientation(
+            250.0,
+            NSLayoutConstraintOrientation::Horizontal,
+        );
+        // SAFETY: the label is a subview of the cell for its lifetime.
+        unsafe { cell.setTextField(Some(&name)) };
+        self.ivars()
+            .status_labels
+            .borrow_mut()
+            .insert(row, status.clone());
+        if r.state == RowState::Running {
+            spin(&icon);
+        }
+        let text = stack(mtm, true, &[&name, &status], 2.0);
+
+        let button = match r.state {
+            RowState::Unconfigured => None,
+            state => {
+                let (symbol, tip) = match state {
+                    RowState::Queued => ("xmark.circle", t("Убрать из очереди")),
                     RowState::Running => (
                         "stop.fill",
-                        "Остановить (следующий запуск продолжит с того же места)",
+                        t("Остановить (следующий запуск продолжит с того же места)"),
                     ),
+                    _ => ("play.fill", t("Запустить")),
                 };
                 let target = self.ivars().target.borrow().clone();
                 // SAFETY: the target (the app delegate) implements rowAction:.
@@ -138,46 +241,50 @@ impl JobList {
                 b.setBordered(false);
                 b.setTag(row);
                 b.setToolTip(Some(&NSString::from_str(tip)));
-                Retained::into_super(Retained::into_super(b))
-            }
-            "status" => {
-                let l = NSTextField::wrappingLabelWithString(&NSString::from_str(&r.status), mtm);
-                l.setFont(Some(&NSFont::systemFontOfSize(11.0)));
-                l.setTextColor(Some(&NSColor::secondaryLabelColor()));
-                l.setMaximumNumberOfLines(2);
-                l.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-                l.setPreferredMaxLayoutWidth(0.0);
-                // SAFETY: the label is a subview of the cell for its lifetime.
-                unsafe { cell.setTextField(Some(&l)) };
-                Retained::into_super(Retained::into_super(l))
-            }
-            _ => {
-                let l = label(mtm, &r.name);
-                l.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-                // SAFETY: the label is a subview of the cell for its lifetime.
-                unsafe { cell.setTextField(Some(&l)) };
-                Retained::into_super(Retained::into_super(l))
+                Some(b)
             }
         };
-        content.setTranslatesAutoresizingMaskIntoConstraints(false);
-        cell.addSubview(&content);
-        content
-            .centerYAnchor()
+
+        // The text sets the row height (rows grow with the status); the icon
+        // and the button are centred on it.
+        for v in [&*icon as &NSView, &text] {
+            v.setTranslatesAutoresizingMaskIntoConstraints(false);
+            cell.addSubview(v);
+        }
+        text.topAnchor()
+            .constraintEqualToAnchor_constant(&cell.topAnchor(), 7.0)
+            .setActive(true);
+        text.bottomAnchor()
+            .constraintEqualToAnchor_constant(&cell.bottomAnchor(), -7.0)
+            .setActive(true);
+        icon.centerYAnchor()
             .constraintEqualToAnchor(&cell.centerYAnchor())
             .setActive(true);
-        content
-            .leadingAnchor()
-            .constraintEqualToAnchor_constant(&cell.leadingAnchor(), 4.0)
+        icon.leadingAnchor()
+            .constraintEqualToAnchor_constant(&cell.leadingAnchor(), 6.0)
             .setActive(true);
-        content
-            .trailingAnchor()
-            .constraintLessThanOrEqualToAnchor_constant(&cell.trailingAnchor(), -4.0)
+        text.leadingAnchor()
+            .constraintEqualToAnchor_constant(&icon.trailingAnchor(), 8.0)
             .setActive(true);
-        if col == "status" {
-            content
-                .trailingAnchor()
-                .constraintEqualToAnchor_constant(&cell.trailingAnchor(), -4.0)
-                .setActive(true);
+        match &button {
+            Some(b) => {
+                b.setTranslatesAutoresizingMaskIntoConstraints(false);
+                cell.addSubview(b);
+                b.centerYAnchor()
+                    .constraintEqualToAnchor(&cell.centerYAnchor())
+                    .setActive(true);
+                b.trailingAnchor()
+                    .constraintEqualToAnchor_constant(&cell.trailingAnchor(), -8.0)
+                    .setActive(true);
+                text.trailingAnchor()
+                    .constraintLessThanOrEqualToAnchor_constant(&b.leadingAnchor(), -6.0)
+                    .setActive(true);
+            }
+            None => {
+                text.trailingAnchor()
+                    .constraintLessThanOrEqualToAnchor_constant(&cell.trailingAnchor(), -8.0)
+                    .setActive(true);
+            }
         }
         Some(Retained::into_super(cell))
     }
@@ -188,10 +295,14 @@ pub struct Overview {
     pub kind: Retained<NSTextField>,
     pub source: Retained<NSTextField>,
     pub dest: Retained<NSTextField>,
-    pub last: Retained<NSTextField>,
+    pub schedule: Retained<NSTextField>,
     pub phase: Retained<NSTextField>,
     pub details: Retained<NSTextField>,
     pub progress: Retained<NSProgressIndicator>,
+    /// Height of the bar's holder: 0 when idle, the bar's height when running.
+    pub progress_height: Retained<objc2_app_kit::NSLayoutConstraint>,
+    pub last_icon: Retained<NSImageView>,
+    pub last: Retained<NSTextField>,
     pub run: Retained<NSButton>,
     pub stop: Retained<NSButton>,
 }
@@ -224,6 +335,12 @@ fn secondary(mtm: MainThreadMarker) -> Retained<NSTextField> {
     l
 }
 
+fn heading(mtm: MainThreadMarker, text: &str) -> Retained<NSTextField> {
+    let l = label(mtm, text);
+    l.setFont(Some(&NSFont::boldSystemFontOfSize(13.0)));
+    l
+}
+
 fn button(
     mtm: MainThreadMarker,
     title: &str,
@@ -241,16 +358,27 @@ fn button(
     }
 }
 
-fn icon_button(
+/// A small square button for the bar under the list (+, −, …).
+fn bar_button(
     mtm: MainThreadMarker,
     symbol: &str,
+    title: &str,
     tip: &str,
     target: &AnyObject,
     action: Sel,
 ) -> Retained<NSButton> {
-    let b = button(mtm, "", target, action);
+    let b = button(mtm, title, target, action);
     add_icon(&b, symbol);
+    b.setBezelStyle(NSBezelStyle::SmallSquare);
     b.setToolTip(Some(&NSString::from_str(tip)));
+    if title.is_empty() {
+        b.widthAnchor()
+            .constraintEqualToConstant(28.0)
+            .setActive(true);
+    }
+    b.heightAnchor()
+        .constraintEqualToConstant(24.0)
+        .setActive(true);
     b
 }
 
@@ -285,65 +413,99 @@ fn filler(mtm: MainThreadMarker) -> Retained<NSView> {
 fn build_overview(mtm: MainThreadMarker, target: &AnyObject) -> (Retained<NSView>, Overview) {
     let title = label(mtm, "");
     title.setFont(Some(&NSFont::boldSystemFontOfSize(20.0)));
+    let rename = button(mtm, "", target, sel!(jobRenamePrompt:));
+    add_icon(&rename, "pencil");
+    rename.setBordered(false);
+    rename.setToolTip(Some(&NSString::from_str(t("Переименовать задание"))));
+    let title_row = stack(mtm, false, &[&title, &rename], 6.0);
     let kind = secondary(mtm);
     let source = secondary(mtm);
     let dest = secondary(mtm);
-    let last = label(mtm, "");
-    last.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    let schedule = secondary(mtm);
+
+    // "Сейчас"
     let phase = label(mtm, "");
-    phase.setFont(Some(&NSFont::boldSystemFontOfSize(13.0)));
     let details = secondary(mtm);
     let progress = NSProgressIndicator::new(mtm);
     progress.setStyle(NSProgressIndicatorStyle::Bar);
     progress.setIndeterminate(false);
     progress.setMinValue(0.0);
     progress.setMaxValue(1.0);
-    progress
-        .widthAnchor()
-        .constraintEqualToConstant(420.0)
-        .setActive(true);
+    let progress_box = NSView::new(mtm);
+    fill(&progress_box, &progress);
+    let now = stack(
+        mtm,
+        true,
+        &[&heading(mtm, t("Сейчас")), &phase, &progress_box, &details],
+        6.0,
+    );
 
-    let run = button(mtm, "Запустить", target, sel!(jobRun:));
+    // "Последний запуск"
+    let last_icon = status_icon(mtm, "");
+    let last = label(mtm, "");
+    last.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    last.setContentCompressionResistancePriority_forOrientation(
+        250.0,
+        NSLayoutConstraintOrientation::Horizontal,
+    );
+    let last_row = stack(mtm, false, &[&last_icon, &last], 6.0);
+    let last_section = stack(
+        mtm,
+        true,
+        &[&heading(mtm, t("Последний запуск")), &last_row],
+        6.0,
+    );
+
+    let run = button(mtm, t("Запустить"), target, sel!(jobRun:));
     add_icon(&run, "play.fill");
     run.setKeyEquivalent(&NSString::from_str("\r"));
-    let stop = button(mtm, "Остановить", target, sel!(stop:));
-    add_icon(&stop, "stop.circle");
+    let stop = button(mtm, t("Остановить"), target, sel!(jobStop:));
+    add_icon(&stop, "stop.fill");
     let buttons = stack(mtm, false, &[&run, &stop], 8.0);
 
-    let last_title = label(mtm, "Последний запуск");
-    last_title.setFont(Some(&NSFont::boldSystemFontOfSize(13.0)));
-    let rename = button(mtm, "", target, sel!(jobRenamePrompt:));
-    add_icon(&rename, "pencil");
-    rename.setBordered(false);
-    rename.setToolTip(Some(&NSString::from_str("Переименовать задание")));
-    let title_row = stack(mtm, false, &[&title, &rename], 6.0);
-    let views: [&NSView; 10] = [
+    let views: [&NSView; 9] = [
         &title_row,
         &kind,
         &source,
         &dest,
-        &last_title,
-        &last,
-        &phase,
-        &details,
-        &progress,
+        &schedule,
+        &now,
+        &last_section,
         &buttons,
+        &filler(mtm),
     ];
-    let content = stack(mtm, true, &views, 8.0);
-    content.setCustomSpacing_afterView(24.0, &dest);
-    content.setCustomSpacing_afterView(16.0, &details);
+    let content = stack(mtm, true, &views, 6.0);
+    content.setCustomSpacing_afterView(4.0, &title_row);
+    content.setCustomSpacing_afterView(24.0, &schedule);
+    content.setCustomSpacing_afterView(24.0, &now);
+    content.setCustomSpacing_afterView(24.0, &last_section);
     content.setEdgeInsets(NSEdgeInsets {
-        top: 16.0,
-        left: 16.0,
-        bottom: 16.0,
-        right: 16.0,
+        top: 20.0,
+        left: 20.0,
+        bottom: 20.0,
+        right: 20.0,
     });
-    for l in [&source, &dest, &last] {
+    for l in [&source, &dest, &schedule] {
         l.setContentCompressionResistancePriority_forOrientation(
             250.0,
             NSLayoutConstraintOrientation::Horizontal,
         );
     }
+    // The progress bar and the "now" block span the full width.
+    for v in [&*now as &NSView, &last_section] {
+        v.widthAnchor()
+            .constraintEqualToAnchor_constant(&content.widthAnchor(), -40.0)
+            .setActive(true);
+    }
+    // The bar lives in a holder that is never hidden (a hidden view in a stack
+    // loses its constraints); the holder is as wide as "now", and its height
+    // collapses to 0 while nothing runs.
+    progress_box
+        .widthAnchor()
+        .constraintEqualToAnchor(&now.widthAnchor())
+        .setActive(true);
+    let progress_height = progress_box.heightAnchor().constraintEqualToConstant(0.0);
+    progress_height.setActive(true);
     (
         Retained::into_super(content),
         Overview {
@@ -351,10 +513,13 @@ fn build_overview(mtm: MainThreadMarker, target: &AnyObject) -> (Retained<NSView
             kind,
             source,
             dest,
-            last,
+            schedule,
             phase,
             details,
             progress,
+            progress_height,
+            last_icon,
+            last,
             run,
             stop,
         },
@@ -444,35 +609,30 @@ fn tab(id: &str, title: &str, view: &NSView) -> Retained<NSTabViewItem> {
 }
 
 pub fn build(mtm: MainThreadMarker, target: &AnyObject) -> MainUi {
-    // --- left: the job list
+    // --- left: the job sidebar
     let table = NSTableView::initWithFrame(
         NSTableView::alloc(mtm),
-        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(340.0, 400.0)),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(SIDEBAR_W, 400.0)),
     );
-    for (id, title, width) in [
-        ("name", "Задание", 90.0),
-        ("status", "Состояние", 220.0),
-        ("action", "", 32.0),
-    ] {
-        let col =
-            NSTableColumn::initWithIdentifier(NSTableColumn::alloc(mtm), &NSString::from_str(id));
-        col.setTitle(&NSString::from_str(title));
-        col.setWidth(width);
-        col.setEditable(false);
-        // Only the status column takes up (or gives back) width.
-        col.setResizingMask(if id == "status" {
-            NSTableColumnResizingOptions::AutoresizingMask
-        } else {
-            NSTableColumnResizingOptions::NoResizing
-        });
-        table.addTableColumn(&col);
-    }
-    // Room for two lines of status, with air above and below.
+    let col =
+        NSTableColumn::initWithIdentifier(NSTableColumn::alloc(mtm), &NSString::from_str("job"));
+    col.setEditable(false);
+    col.setResizingMask(NSTableColumnResizingOptions::AutoresizingMask);
+    table.addTableColumn(&col);
+    table.setHeaderView(None);
+    // A click on the empty part of the list must not leave the right side
+    // showing a job that is no longer selected (it then stops updating).
+    table.setAllowsEmptySelection(false);
+    // Inset: white background, rounded selection (the source-list style
+    // shows a grey sidebar background outside a split view).
+    table.setStyle(NSTableViewStyle::Inset);
+    table.setBackgroundColor(&NSColor::controlBackgroundColor());
     table.setRowHeight(44.0);
+    // Each row as tall as its content (long statuses wrap).
+    table.setUsesAutomaticRowHeights(true);
     table.setColumnAutoresizingStyle(
-        NSTableViewColumnAutoresizingStyle::UniformColumnAutoresizingStyle,
+        NSTableViewColumnAutoresizingStyle::LastColumnOnlyAutoresizingStyle,
     );
-    table.setUsesAlternatingRowBackgroundColors(true);
     table.setFocusRingType(objc2_app_kit::NSFocusRingType::None);
     let list = JobList::new(mtm, target);
     // SAFETY: the data source / delegate is kept alive in MainUi as long as the table.
@@ -482,7 +642,7 @@ pub fn build(mtm: MainThreadMarker, target: &AnyObject) -> MainUi {
     }
     let scroll = NSScrollView::initWithFrame(
         NSScrollView::alloc(mtm),
-        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(340.0, 400.0)),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(SIDEBAR_W, 400.0)),
     );
     scroll.setDocumentView(Some(&table));
     scroll.setHasVerticalScroller(true);
@@ -492,17 +652,41 @@ pub fn build(mtm: MainThreadMarker, target: &AnyObject) -> MainUi {
     scroll.setContentHuggingPriority_forOrientation(1.0, NSLayoutConstraintOrientation::Vertical);
     scroll
         .widthAnchor()
-        .constraintEqualToConstant(380.0)
+        .constraintEqualToConstant(SIDEBAR_W)
         .setActive(true);
+    table.sizeLastColumnToFit();
 
-    let add = icon_button(mtm, "plus", "Новое задание", target, sel!(jobAdd:));
-    let remove = icon_button(mtm, "minus", "Удалить задание", target, sel!(jobRemove:));
-    let run_all = button(mtm, "Запустить все", target, sel!(runAll:));
-    add_icon(&run_all, "play.circle");
-    let left_buttons = stack(mtm, false, &[&add, &remove, &run_all], 6.0);
-    let list_title = label(mtm, "Задания");
-    list_title.setFont(Some(&NSFont::boldSystemFontOfSize(15.0)));
-    let left = stack(mtm, true, &[&list_title, &scroll, &left_buttons], 8.0);
+    // The bar right under the list: + and − on the left, "run all" on the right.
+    let add = bar_button(mtm, "plus", "", t("Новое задание"), target, sel!(jobAdd:));
+    let remove = bar_button(
+        mtm,
+        "minus",
+        "",
+        t("Удалить задание"),
+        target,
+        sel!(jobRemove:),
+    );
+    let run_all = bar_button(
+        mtm,
+        // A plain triangle: the same weight and size as + and − next to it.
+        "play.fill",
+        t("Запустить все"),
+        t("Запустить все задания по очереди"),
+        target,
+        sel!(runAll:),
+    );
+    let bar_space = NSView::new(mtm);
+    bar_space
+        .setContentHuggingPriority_forOrientation(1.0, NSLayoutConstraintOrientation::Horizontal);
+    let bar = stack(mtm, false, &[&add, &remove, &bar_space, &run_all], 0.0);
+    // + and − share one border line instead of a double one.
+    bar.setCustomSpacing_afterView(-1.0, &add);
+    bar.widthAnchor()
+        .constraintEqualToConstant(SIDEBAR_W)
+        .setActive(true);
+    let list_title = heading(mtm, t("Задания"));
+    let left = stack(mtm, true, &[&list_title, &scroll, &bar], 0.0);
+    left.setCustomSpacing_afterView(8.0, &list_title);
 
     // --- right: tabs for the selected job
     let (overview_view, overview) = build_overview(mtm, target);
@@ -518,30 +702,29 @@ pub fn build(mtm: MainThreadMarker, target: &AnyObject) -> MainUi {
     }
     tabs.addTabViewItem(&tab(
         "overview",
-        "Обзор",
+        t("Обзор"),
         &pinned(mtm, &overview_view, false),
     ));
     tabs.addTabViewItem(&tab(
         "settings",
-        "Настройки",
+        t("Настройки"),
         &pinned(mtm, &settings.view, false),
     ));
     tabs.addTabViewItem(&tab(
         "restore",
-        "Восстановление",
+        t("Восстановление"),
         &pinned(mtm, &restore.view, true),
     ));
 
     let empty_text = NSTextField::wrappingLabelWithString(
-        &NSString::from_str(
-            "Заданий пока нет.\n\nНажмите «+» слева, чтобы добавить первое: \
+        &NSString::from_str(t(
+            "Заданий пока нет.\n\nНажмите «+» под списком, чтобы добавить первое: \
              снапшоты (зашифрованный бэкап с историей версий) или зеркало \
              (обычная копия файлов, которую видно в Finder).",
-        ),
+        )),
         mtm,
     );
-    empty_text.setFont(Some(&NSFont::systemFontOfSize(15.0)));
-    empty_text.setPreferredMaxLayoutWidth(460.0);
+    empty_text.setPreferredMaxLayoutWidth(420.0);
     let empty = stack(mtm, true, &[&empty_text, &filler(mtm)], 8.0);
     empty.setEdgeInsets(NSEdgeInsets {
         top: 40.0,
@@ -556,36 +739,37 @@ pub fn build(mtm: MainThreadMarker, target: &AnyObject) -> MainUi {
     fill(&right, &empty);
     right.setContentHuggingPriority_forOrientation(1.0, NSLayoutConstraintOrientation::Horizontal);
 
-    // Fixed geometry: the list keeps its width, the right side takes the
-    // rest, whatever the selected tab contains.
-    let content = NSView::new(mtm);
-    for v in [&*left as &NSView, &right] {
-        v.setTranslatesAutoresizingMaskIntoConstraints(false);
-        content.addSubview(v);
-        v.topAnchor()
-            .constraintEqualToAnchor_constant(&content.topAnchor(), 12.0)
-            .setActive(true);
-        v.bottomAnchor()
-            .constraintEqualToAnchor_constant(&content.bottomAnchor(), -12.0)
-            .setActive(true);
-    }
-    left.leadingAnchor()
-        .constraintEqualToAnchor_constant(&content.leadingAnchor(), 12.0)
-        .setActive(true);
-    right
-        .leadingAnchor()
-        .constraintEqualToAnchor_constant(&left.trailingAnchor(), 12.0)
-        .setActive(true);
-    right
-        .trailingAnchor()
-        .constraintEqualToAnchor_constant(&content.trailingAnchor(), -12.0)
-        .setActive(true);
+    // Fixed geometry with frames, not constraints: the list keeps its width
+    // and the right side takes the rest, whatever a tab's content would like.
+    // (With constraints, a tab's content could pull the right side narrower.)
+    let (w, h) = (WINDOW_W, WINDOW_H);
+    let content = NSView::initWithFrame(
+        NSView::alloc(mtm),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, h)),
+    );
+    left.setFrame(NSRect::new(
+        NSPoint::new(MARGIN, MARGIN),
+        NSSize::new(SIDEBAR_W, h - 2.0 * MARGIN),
+    ));
+    left.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewHeightSizable | NSAutoresizingMaskOptions::ViewMaxXMargin,
+    );
+    let right_x = MARGIN + SIDEBAR_W + MARGIN;
+    right.setFrame(NSRect::new(
+        NSPoint::new(right_x, MARGIN),
+        NSSize::new(w - right_x - MARGIN, h - 2.0 * MARGIN),
+    ));
+    right.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+    content.addSubview(&left);
+    content.addSubview(&right);
 
     // SAFETY: we keep the window alive ourselves (released-when-closed is off).
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1120.0, 700.0)),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WINDOW_W, WINDOW_H)),
             NSWindowStyleMask::Titled
                 | NSWindowStyleMask::Closable
                 | NSWindowStyleMask::Miniaturizable
@@ -598,7 +782,7 @@ pub fn build(mtm: MainThreadMarker, target: &AnyObject) -> MainUi {
     unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(&NSString::from_str("iBindle"));
     window.setContentView(Some(&content));
-    window.setContentMinSize(NSSize::new(1080.0, 600.0));
+    window.setContentMinSize(NSSize::new(960.0, 540.0));
     window.center();
 
     MainUi {
@@ -624,36 +808,41 @@ impl MainUi {
         if *self.list.ivars().rows.borrow() == rows {
             return;
         }
-        self.fit_name_column(&rows);
-        let selected = self.table.selectedRow();
         let len = rows.len() as isize;
+        // Only the status texts changed: update them in place.
+        let same_shape = {
+            let old = self.list.ivars().rows.borrow();
+            old.len() == rows.len()
+                && old
+                    .iter()
+                    .zip(&rows)
+                    .all(|(a, b)| a.name == b.name && a.symbol == b.symbol && a.state == b.state)
+        };
+        if same_shape {
+            let labels = self.list.ivars().status_labels.borrow();
+            let all_there = (0..len).all(|i| labels.contains_key(&i));
+            if all_there {
+                for (i, r) in rows.iter().enumerate() {
+                    labels[&(i as NSInteger)].setStringValue(&NSString::from_str(&r.status));
+                }
+                drop(labels);
+                *self.list.ivars().rows.borrow_mut() = rows;
+                // The status may now take more or fewer lines.
+                self.table.noteHeightOfRowsWithIndexesChanged(
+                    &NSIndexSet::indexSetWithIndexesInRange(objc2_foundation::NSRange::new(
+                        0,
+                        len as usize,
+                    )),
+                );
+                return;
+            }
+        }
+        let selected = self.table.selectedRow();
         *self.list.ivars().rows.borrow_mut() = rows;
+        self.list.ivars().status_labels.borrow_mut().clear();
         self.table.reloadData();
         if selected >= 0 && selected < len {
             self.select_row(selected);
-        }
-    }
-
-    /// The name column is as wide as the longest name; the status column
-    /// gets the rest of the width (and wraps).
-    fn fit_name_column(&self, rows: &[Row]) {
-        let mtm = self.window.mtm();
-        let widest = rows
-            .iter()
-            .map(|r| r.name.as_str())
-            .chain(["Задание"])
-            .map(|t| label(mtm, t).fittingSize().width)
-            .fold(0.0, f64::max);
-        let cols = self.table.tableColumns();
-        let name_w = (widest + 12.0).min(200.0);
-        let gap = self.table.intercellSpacing().width;
-        let total = self.table.frame().size.width;
-        for (i, col) in cols.iter().enumerate() {
-            match i {
-                0 => col.setWidth(name_w),
-                1 => col.setWidth((total - name_w - 32.0 - 3.0 * gap).max(100.0)),
-                _ => {}
-            }
         }
     }
 

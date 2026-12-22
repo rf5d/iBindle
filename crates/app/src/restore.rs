@@ -2,6 +2,7 @@
 //! The "Восстановление" tab of a job: pick a snapshot, browse its files and
 //! folders in a Finder-like tree, select what to bring back.
 
+use crate::i18n::t;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -39,7 +40,7 @@ impl Tree {
             t.children.entry(parent).or_default().push(e.path.clone());
             let date = e.mtime.map_or(String::new(), |ts| {
                 ts.to_zoned(TimeZone::system())
-                    .strftime("%d.%m.%Y %H:%M")
+                    .strftime(crate::i18n::date_time_format())
                     .to_string()
             });
             t.info.insert(
@@ -211,13 +212,39 @@ fn button(
 }
 
 /// Adds an SF Symbol icon in front of a button's title.
+/// Sets a button's title, keeping the gap after its icon (if it has one).
+pub(crate) fn set_button_title(b: &NSButton, title: &str) {
+    let t = if b.image().is_some() {
+        format!("\u{a0}\u{a0}{title}")
+    } else {
+        title.to_string()
+    };
+    if b.title().to_string() != t {
+        b.setTitle(&NSString::from_str(&t));
+    }
+}
+
 pub(crate) fn add_icon(b: &NSButton, symbol: &str) {
     if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
         &NSString::from_str(symbol),
         None,
     ) {
         b.setImage(Some(&img));
-        b.setImagePosition(NSCellImagePosition::ImageLeading);
+        let title = b.title().to_string();
+        if title.is_empty() {
+            // Icon-only buttons: keep the symbol centred.
+            b.setImagePosition(NSCellImagePosition::ImageOnly);
+        } else {
+            b.setImagePosition(NSCellImagePosition::ImageLeading);
+            // AppKit puts the symbol right against the text; give it air.
+            // (Plain leading spaces are dropped by AppKit; no-break spaces are not.)
+            if !title.starts_with('\u{a0}') {
+                b.setTitle(&NSString::from_str(&format!(
+                    "\u{a0}\u{a0}{}",
+                    title.trim_start()
+                )));
+            }
+        }
     }
 }
 
@@ -243,7 +270,7 @@ pub fn build(mtm: MainThreadMarker, target: &AnyObject) -> RestoreUi {
         popup.setAction(Some(sel!(restoreSnapshotChanged:)));
     }
     let top_title =
-        NSTextField::labelWithString(&NSString::from_str("Бэкап к восстановлению:"), mtm);
+        NSTextField::labelWithString(&NSString::from_str(t("Бэкап к восстановлению:")), mtm);
     top_title.setFont(Some(&NSFont::boldSystemFontOfSize(13.0)));
     let top = hstack(mtm, &[&top_title, &popup]);
 
@@ -252,9 +279,9 @@ pub fn build(mtm: MainThreadMarker, target: &AnyObject) -> RestoreUi {
         NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(720.0, 360.0)),
     );
     for (id, title, width) in [
-        ("name", "Имя", 430.0),
-        ("size", "Размер", 100.0),
-        ("date", "Изменён", 140.0),
+        ("name", t("Имя"), 430.0),
+        ("size", t("Размер"), 100.0),
+        ("date", t("Изменён"), 140.0),
     ] {
         let col =
             NSTableColumn::initWithIdentifier(NSTableColumn::alloc(mtm), &NSString::from_str(id));
@@ -301,35 +328,40 @@ pub fn build(mtm: MainThreadMarker, target: &AnyObject) -> RestoreUi {
     scroll.setContentHuggingPriority_forOrientation(1.0, NSLayoutConstraintOrientation::Vertical);
 
     let hint = NSTextField::wrappingLabelWithString(
-        &NSString::from_str(
+        &NSString::from_str(t(
             "Выделите папки и файлы (несколько — с ⌘ или ⇧). Если ничего не выделено, \
              восстановится весь снапшот. Файлы попадут в новую отдельную папку; iCloud не меняется.",
-        ),
+        )),
         mtm,
     );
-    hint.setTextColor(Some(&NSColor::labelColor()));
-    hint.setFont(Some(&NSFont::systemFontOfSize(15.0)));
+    hint.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+    hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
     hint.setPreferredMaxLayoutWidth(0.0);
     let summary = NSTextField::labelWithString(&NSString::from_str(""), mtm);
     summary.setFont(Some(&NSFont::boldSystemFontOfSize(13.0)));
     let hint_view: Retained<NSView> = Retained::into_super(Retained::into_super(hint));
     let contents_title =
-        NSTextField::labelWithString(&NSString::from_str("Что содержится в этом бэкапе:"), mtm);
+        NSTextField::labelWithString(&NSString::from_str(t("Что содержится в этом бэкапе:")), mtm);
     contents_title.setFont(Some(&NSFont::boldSystemFontOfSize(13.0)));
 
     // Blue "Restore" with a restore icon (also the default button, Enter).
-    let restore = button(mtm, "Восстановить…", target, sel!(restoreRun:));
+    let restore = button(mtm, t("Восстановить…"), target, sel!(restoreRun:));
     restore.setKeyEquivalent(&NSString::from_str("\r"));
     // Default button: macOS draws it blue (Enter presses it).
     add_icon(&restore, "clock.arrow.circlepath");
     let buttons = hstack(mtm, &[&restore]);
 
     let message = NSTextField::wrappingLabelWithString(&NSString::from_str(""), mtm);
-    message.setFont(Some(&NSFont::systemFontOfSize(14.0)));
+    message.setFont(Some(&NSFont::systemFontOfSize(13.0)));
     message.setPreferredMaxLayoutWidth(0.0);
-    let reveal = button(mtm, "Показать в Finder", target, sel!(restoreRevealMirror:));
+    let reveal = button(
+        mtm,
+        t("Показать в Finder"),
+        target,
+        sel!(restoreRevealMirror:),
+    );
     add_icon(&reveal, "folder");
-    let load = button(mtm, "Открыть бэкап…", target, sel!(restoreLoad:));
+    let load = button(mtm, t("Открыть бэкап…"), target, sel!(restoreLoad:));
     add_icon(&load, "lock.open");
 
     let column = |views: &[&NSView]| {
@@ -338,10 +370,10 @@ pub fn build(mtm: MainThreadMarker, target: &AnyObject) -> RestoreUi {
         c.setAlignment(NSLayoutAttribute::Leading);
         c.setSpacing(10.0);
         c.setEdgeInsets(NSEdgeInsets {
-            top: 16.0,
-            left: 16.0,
-            bottom: 16.0,
-            right: 16.0,
+            top: 20.0,
+            left: 20.0,
+            bottom: 20.0,
+            right: 20.0,
         });
         for v in views {
             c.addArrangedSubview(v);
@@ -365,7 +397,7 @@ pub fn build(mtm: MainThreadMarker, target: &AnyObject) -> RestoreUi {
         (&hint_view, &browser),
     ] {
         w.widthAnchor()
-            .constraintEqualToAnchor_constant(&c.widthAnchor(), -32.0)
+            .constraintEqualToAnchor_constant(&c.widthAnchor(), -40.0)
             .setActive(true);
     }
     let holder = NSView::new(mtm);
@@ -397,7 +429,7 @@ impl RestoreUi {
         self.browser.setHidden(true);
         self.message_view.setHidden(false);
         self.message.setStringValue(&NSString::from_str(text));
-        self.message.setHidden(text.is_empty());
+        // Not hidden (a hidden view in a stack loses its width constraint).
         self.reveal.setHidden(!reveal);
         self.load.setHidden(!load);
     }
@@ -419,8 +451,9 @@ impl RestoreUi {
         let (files, bytes) = tree.total();
         *self.source.ivars().borrow_mut() = tree;
         self.outline.reloadData();
-        self.summary.setStringValue(&NSString::from_str(&format!(
-            "В бэкапе: {files} файлов, {}",
+        self.summary.setStringValue(&NSString::from_str(&tr!(
+            "В бэкапе: {}, {}",
+            crate::i18n::n_files(files as u64),
             human(bytes)
         )));
     }

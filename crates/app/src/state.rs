@@ -2,6 +2,7 @@
 //! App settings (JSON next to the journals), the status shared between the
 //! worker thread and the menu, and the reporter that feeds it.
 
+use crate::i18n::t;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -9,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
-use ibindle_core::util::{human_duration, state_dir};
+use ibindle_core::util::state_dir;
 use ibindle_core::{Cancel, Phase, Progress, RepoSpec, Reporter};
 use serde::{Deserialize, Serialize};
 
@@ -42,6 +43,13 @@ pub struct JobCfg {
     /// Mirror: the destination folder.
     #[serde(default)]
     pub mirror: Option<PathBuf>,
+    /// When it runs by itself.
+    #[serde(default)]
+    pub schedule: crate::schedule::Schedule,
+    /// When the schedule was set (unix seconds): the first run is the first
+    /// scheduled time after it, not right away.
+    #[serde(default)]
+    pub schedule_since: i64,
 }
 
 impl JobCfg {
@@ -53,6 +61,8 @@ impl JobCfg {
             source: None,
             repo: None,
             mirror: None,
+            schedule: Default::default(),
+            schedule_since: 0,
         }
     }
 
@@ -90,8 +100,8 @@ impl JobCfg {
 
     pub fn kind_text(&self) -> &'static str {
         match self.kind {
-            JobKind::Snapshots => "Снапшоты (шифрование, история версий)",
-            JobKind::Mirror => "Зеркало (обычная копия файлов)",
+            JobKind::Snapshots => t("Снапшоты (шифрование, история версий)"),
+            JobKind::Mirror => t("Зеркало (обычная копия файлов)"),
         }
     }
 }
@@ -157,14 +167,14 @@ impl AppConfig {
         let mut backup_id = None;
         let mut mirror_id = None;
         if let Some(repo) = self.backup.take() {
-            let mut j = JobCfg::new(JobKind::Snapshots, "Бэкап");
+            let mut j = JobCfg::new(JobKind::Snapshots, t("Бэкап"));
             j.source = self.source.clone();
             j.repo = Some(repo);
             backup_id = Some(j.id.clone());
             self.jobs.push(j);
         }
         if let Some(dest) = self.mirror.take() {
-            let mut j = JobCfg::new(JobKind::Mirror, "Зеркало");
+            let mut j = JobCfg::new(JobKind::Mirror, t("Зеркало"));
             // Distinct id even when created in the same nanosecond as the backup.
             j.id.push('m');
             j.source = self.source.clone();
@@ -250,7 +260,7 @@ pub fn keychain_set(account: &str, secret: &str) -> Result<()> {
         account,
         secret.as_bytes(),
     )
-    .map_err(|e| anyhow::anyhow!("не удалось сохранить в Связке ключей: {e}"))?;
+    .map_err(|e| anyhow::anyhow!("{}", tr!("не удалось сохранить в Связке ключей: {}", e)))?;
     keychain_cache()
         .lock()
         .unwrap()
@@ -299,6 +309,8 @@ pub struct Status {
     /// Jobs waiting to run, in order.
     pub queue: std::collections::VecDeque<String>,
     pub progress: Option<Progress>,
+    /// When the running activity started: the UI shows the time elapsed.
+    pub started: Option<std::time::Instant>,
     pub last_line: String,
     pub stop_requests: u8,
     /// Set by a finished restore: the UI shows it in Finder.
@@ -411,10 +423,12 @@ pub fn when(unix: i64) -> String {
     let days = (now.date() - t.date()).get_days();
     let hm = t.strftime("%H:%M");
     match days {
-        0 => format!("сегодня в {hm}"),
-        1 => format!("вчера в {hm}"),
-        _ if t.year() == now.year() => format!("{} в {hm}", t.strftime("%d.%m")),
-        _ => format!("{} в {hm}", t.strftime("%d.%m.%Y")),
+        0 => tr!("сегодня в {}", hm),
+        1 => tr!("вчера в {}", hm),
+        _ if t.year() == now.year() => {
+            tr!("{} в {}", t.strftime(crate::i18n::day_format()), hm)
+        }
+        _ => tr!("{} в {}", t.strftime(crate::i18n::date_format()), hm),
     }
 }
 
@@ -441,7 +455,7 @@ const WARN: &str = "exclamationmark.triangle";
 /// Last result of a job when idle: "сегодня в 15:04 — завершён".
 pub fn idle_line(job: &JobCfg, h: &History) -> Line {
     if !job.configured() {
-        return ("не настроено".into(), "gearshape");
+        return (t("не настроено").into(), "gearshape");
     }
     let rec = h.jobs.get(&job.id);
     match job.kind {
@@ -452,8 +466,8 @@ pub fn idle_line(job: &JobCfg, h: &History) -> Line {
                     format!("{} — {}", when(r.finished_unix), r.text),
                     if r.ok { OK } else { WARN },
                 ),
-                (_, Some(s)) => (format!("последний снапшот {}", when(s)), OK),
-                _ => ("ещё не запускалось".into(), "clock"),
+                (_, Some(s)) => (tr!("последний снапшот {}", when(s)), OK),
+                _ => (t("ещё не запускалось").into(), "clock"),
             }
         }
         JobKind::Mirror => {
@@ -475,25 +489,25 @@ pub fn idle_line(job: &JobCfg, h: &History) -> Line {
                     format!("{} — {}", when(l.finished_unix), mirror_summary(&l)),
                     if l.failed > 0 || l.stopped { WARN } else { OK },
                 ),
-                _ => ("ещё не запускалось".into(), "clock"),
+                _ => (t("ещё не запускалось").into(), "clock"),
             }
         }
     }
 }
 
 pub fn mirror_summary(l: &ibindle_core::mirror::LastRun) -> String {
-    let mut s = format!("скопировано {}, в архив {}", l.copied, l.archived);
+    let mut s = tr!("скопировано {}, в архив {}", l.copied, l.archived);
     if l.deleted > 0 {
-        s.push_str(&format!(", удалено {}", l.deleted));
+        s.push_str(&tr!(", удалено {}", l.deleted));
     }
     if l.problems > 0 {
-        s.push_str(&format!(", пропущено {}", l.problems));
+        s.push_str(&tr!(", пропущено {}", l.problems));
     }
     if l.failed > 0 {
-        s.push_str(&format!(", ошибок {}", l.failed));
+        s.push_str(&tr!(", ошибок {}", l.failed));
     }
     if l.stopped {
-        s.push_str(" (остановлено)");
+        s.push_str(t(" (остановлено)"));
     }
     s
 }
@@ -501,6 +515,8 @@ pub fn mirror_summary(l: &ibindle_core::mirror::LastRun) -> String {
 /// Progress of the running activity: (phase line, details line, fraction 0..1).
 pub struct Live {
     pub phase: String,
+    /// The phase without the leading "Running", for the job list.
+    pub short: String,
     pub details: String,
     pub fraction: Option<f64>,
 }
@@ -511,53 +527,63 @@ impl Shared {
         let s = self.status.lock().unwrap();
         let (activity, _) = s.running.as_ref()?;
         let what = match activity {
-            Activity::Backup => "бэкап",
-            Activity::Mirror => "зеркало",
-            Activity::Restore => "восстановление",
+            Activity::Backup => t("бэкап"),
+            Activity::Mirror => t("зеркало"),
+            Activity::Restore => t("восстановление"),
         };
         let stopping = if s.stop_requests > 0 {
-            " (останавливается…)"
+            t(" (останавливается…)")
         } else {
             ""
         };
         let Some(p) = &s.progress else {
             return Some(Live {
-                phase: format!("Идёт {what}: запуск…{stopping}"),
-                details: String::new(),
+                phase: tr!("Идёт {}: запуск…{}", what, stopping),
+                short: format!("{what}: {}{stopping}", t("запуск…")),
+                details: s
+                    .started
+                    .map(|t0| tr!("прошло {}", elapsed(t0.elapsed())))
+                    .unwrap_or_default(),
                 fraction: None,
             });
         };
         let phase = match p.phase {
-            Phase::Scanning => "проверка",
-            Phase::Downloading => "скачивание из iCloud",
-            Phase::Snapshot => "сохранение снапшота",
-            Phase::Copying => "копирование",
-            Phase::Restoring => "запись файлов",
-            Phase::Finishing => "возврат файлов в iCloud",
-            Phase::Done => "готово",
-            Phase::Stopped => "остановлено",
-            Phase::Failed => "ошибка",
+            Phase::Scanning => t("проверка"),
+            Phase::Downloading => t("скачивание из iCloud"),
+            Phase::Snapshot => t("сохранение снапшота"),
+            Phase::Copying => t("копирование"),
+            Phase::Restoring => t("запись файлов"),
+            Phase::Finishing => t("возврат файлов в iCloud"),
+            Phase::Done => t("готово"),
+            Phase::Stopped => t("остановлено"),
+            Phase::Failed => t("ошибка"),
         };
         let mut details = String::new();
         let mut fraction = None;
         if p.total_files == 0 && p.total_bytes > 0 {
-            details = format!(
+            details = tr!(
                 "{} из {}",
                 ibindle_core::util::human(p.done_bytes),
                 ibindle_core::util::human(p.total_bytes)
             );
             fraction = Some(p.done_bytes as f64 / p.total_bytes as f64);
         } else if p.total_files > 0 {
-            details = format!("{} из {} файлов", p.done_files, p.total_files);
+            details = tr!("{} из {} файлов", p.done_files, p.total_files);
             fraction = Some(p.done_files as f64 / p.total_files as f64);
+        }
+        if let Some(t0) = s.started
+            && !details.is_empty()
+        {
+            details.push_str(&tr!(" · прошло {}", elapsed(t0.elapsed())));
         }
         if let Some(eta) = p.eta
             && !details.is_empty()
         {
-            details.push_str(&format!(" · осталось ≈ {}", human_duration(eta)));
+            details.push_str(&tr!(" · осталось ≈ {}", duration_ru(eta)));
         }
         Some(Live {
-            phase: format!("Идёт {what}: {phase}{stopping}"),
+            phase: tr!("Идёт {}: {}{}", what, phase, stopping),
+            short: format!("{what}: {phase}{stopping}"),
             details,
             fraction: fraction.map(|f| f.clamp(0.0, 1.0)),
         })
@@ -575,16 +601,14 @@ impl Shared {
         if running {
             let live = self.live();
             let text = match live {
-                Some(l) if !l.details.is_empty() => {
-                    format!("{} · {}", l.phase.trim_start_matches("Идёт "), l.details)
-                }
-                Some(l) => l.phase.trim_start_matches("Идёт ").to_string(),
-                None => "запуск…".into(),
+                Some(l) if !l.details.is_empty() => format!("{} · {}", l.short, l.details),
+                Some(l) => l.short,
+                None => t("запуск…").into(),
             };
             return (text, "arrow.triangle.2.circlepath");
         }
         if let Some(n) = queued {
-            return (format!("в очереди ({})", n + 1), "hourglass");
+            return (tr!("в очереди ({})", n + 1), "hourglass");
         }
         idle_line(job, h)
     }
@@ -621,5 +645,26 @@ impl Reporter for AppReporter {
 
     fn progress(&self, p: &Progress) {
         self.shared.status.lock().unwrap().progress = Some(p.clone());
+    }
+}
+
+/// Time since the start: "0 мин", "14 мин", "2 ч 5 мин".
+pub fn elapsed(d: std::time::Duration) -> String {
+    let m = d.as_secs() / 60;
+    match m {
+        0..60 => tr!("{} мин", m),
+        60..1440 => tr!("{} ч {} мин", m / 60, m % 60),
+        _ => tr!("{} д {} ч", m / 1440, (m % 1440) / 60),
+    }
+}
+
+/// "2 ч 23 мин", "14 мин", "меньше минуты": remaining time in the UI.
+pub fn duration_ru(d: std::time::Duration) -> String {
+    let m = d.as_secs() / 60;
+    match m {
+        0 => t("меньше минуты").into(),
+        1..60 => tr!("{} мин", m),
+        60..1440 => tr!("{} ч {} мин", m / 60, m % 60),
+        _ => tr!("{} д {} ч", m / 1440, (m % 1440) / 60),
     }
 }

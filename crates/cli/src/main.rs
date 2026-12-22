@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use ibindle_core::mirror::POLICY_EXPLANATION;
+use ibindle_core::mirror::POLICY_EXPLANATION_EN;
 use ibindle_core::util::{FsKind, default_icloud_root, human, journal_path};
 use ibindle_core::{
     BackupConfig, Cancel, Cloud, DeletedPolicy, FakeCloud, MirrorConfig, PolicyRequired, RepoSpec,
@@ -220,7 +220,7 @@ fn main() {
 
     if let Err(e) = run(Cli::parse(), &cancel) {
         if e.downcast_ref::<PolicyRequired>().is_some() {
-            eprintln!("{POLICY_EXPLANATION}\n");
+            eprintln!("{POLICY_EXPLANATION_EN}\n");
             eprintln!("Run the mirror again with one of:");
             eprintln!(
                 "  --deleted archive --archive-days 30     (recommended; pick your number of days)"

@@ -9,6 +9,7 @@
 //!   opendal:webdav                      options: endpoint, username, password, root
 //!   rest:https://user:pass@host:8000/   restic rest-server
 
+pub use rustic_core::repofile::SnapshotFile;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -17,7 +18,7 @@ use anyhow::{Context, Result, anyhow};
 use rustic_backend::BackendOptions;
 use rustic_core::{
     ConfigOptions, Credentials, IndexedIdsStatus, KeyOptions, LocalDestination, LsOptions,
-    OpenStatus, Repository, RepositoryOptions, RestoreOptions, repofile::SnapshotFile,
+    OpenStatus, Repository, RepositoryOptions, RestoreOptions,
 };
 use serde::{Deserialize, Serialize};
 
@@ -281,17 +282,27 @@ impl RepoSpec {
     }
 }
 
-/// One line describing a snapshot, for lists.
+/// One line describing a snapshot, for lists (English; the app makes its own).
 pub fn snapshot_label(s: &SnapshotFile) -> String {
-    let kind = if s.tags.contains(crate::engine::TAG_COMPLETE) {
-        "полный"
+    let kind = if is_complete(s) {
+        "complete"
     } else {
-        "частичный"
+        "partial"
     };
-    let files = s.summary.as_ref().map_or(0, |m| m.total_files_processed);
     format!(
-        "{} · {kind} · {files} файлов · {}",
-        s.time.strftime("%d.%m.%Y %H:%M"),
+        "{} · {kind} · {} files · {}",
+        s.time.strftime("%Y-%m-%d %H:%M"),
+        snapshot_files(s),
         &s.id.to_string()[..8]
     )
+}
+
+/// True if the snapshot is a finished backup, not a batch of an unfinished one.
+pub fn is_complete(s: &SnapshotFile) -> bool {
+    s.tags.contains(crate::engine::TAG_COMPLETE)
+}
+
+/// How many files the snapshot covers.
+pub fn snapshot_files(s: &SnapshotFile) -> u64 {
+    s.summary.as_ref().map_or(0, |m| m.total_files_processed)
 }

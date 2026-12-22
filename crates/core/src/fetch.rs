@@ -167,13 +167,16 @@ impl Evictor {
     /// Waits for all queued evictions, retries the failed ones once more
     /// after a pause, and returns the files that still stay downloaded (the
     /// caller keeps them in its journal, so the next run tries again).
-    pub fn finish(mut self) -> Vec<PathBuf> {
+    /// Waits for the queued evictions. With `retry`, files that could not be
+    /// evicted get one more try after a pause (skipped when the user stopped
+    /// the run: those files stay in the journal for the next run anyway).
+    pub fn finish(mut self, retry: bool) -> Vec<PathBuf> {
         drop(self.tx.take());
         for w in self.workers.drain(..) {
             let _ = w.join();
         }
         let failed = std::mem::take(&mut *self.failed.lock().unwrap());
-        if failed.is_empty() {
+        if failed.is_empty() || !retry {
             return failed;
         }
         self.reporter.line(&format!(

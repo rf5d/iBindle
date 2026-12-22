@@ -17,7 +17,7 @@ returns them to the cloud, so the backup is complete without filling your disk.
   Cloudflare R2, Wasabi, MinIO…), WebDAV, restic REST server.
 - Native macOS app written in Rust (`objc2`): any number of backup jobs, a main window and a menu bar icon, plus a command-line tool.
 
-Interface language: Russian for now. License: GPL-3.0-or-later.
+Interface languages: English and Russian (follows the macOS language, or the one chosen in iBindle → Settings…). License: GPL-3.0-or-later.
 
 iCloud and iCloud Drive are trademarks of Apple Inc., registered in the U.S. and other countries.
 iBindle is an independent project and is not affiliated with or endorsed by Apple.

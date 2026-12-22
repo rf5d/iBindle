@@ -7,14 +7,15 @@
 //! and `MainThreadOnly`). Jobs run on a worker thread that only touches
 //! `Shared` (a Mutex), never AppKit.
 
+use crate::i18n::t;
 use std::cell::{OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 
 use anyhow::{Result, anyhow, bail};
-use ibindle_core::mirror::{self, MirrorSettings, POLICY_EXPLANATION};
-use ibindle_core::repo::snapshot_label;
+use ibindle_core::mirror::{self, MirrorSettings, POLICY_EXPLANATION, POLICY_EXPLANATION_EN};
+use ibindle_core::repo::{is_complete, snapshot_files};
 use ibindle_core::util::{journal_path, timestamp};
 use ibindle_core::{
     BackupConfig, Cancel, DeletedPolicy, MirrorConfig, RepoSpec, Reporter, native_cloud,
@@ -42,7 +43,9 @@ use crate::state::{
     Activity, AppConfig, AppReporter, History, JobCfg, JobKind, Shared, config_path, keychain_get,
     keychain_set, load_secrets, log_path, spec_key, store_secrets,
 };
-use crate::window::{MainUi, Row, RowState, TAB_OVERVIEW, TAB_RESTORE, TAB_SETTINGS};
+use crate::window::{
+    MainUi, Row, RowState, TAB_OVERVIEW, TAB_RESTORE, TAB_SETTINGS, set_status_icon,
+};
 
 #[derive(Default)]
 pub struct Ivars {
@@ -60,6 +63,12 @@ pub struct Ivars {
     /// Id of the job shown on the right of the main window.
     selected: RefCell<Option<String>>,
     restore: RefCell<Option<RestoreState>>,
+    /// When the schedule was last checked (unix seconds).
+    schedule_checked: RefCell<Option<i64>>,
+    /// The scheduled time each job was last queued for.
+    schedule_started: RefCell<std::collections::HashMap<String, i64>>,
+    /// The app's settings window, built when first opened.
+    prefs: RefCell<Option<crate::prefs::PrefsUi>>,
 }
 
 /// The snapshot list loaded in the Restore tab, and what is needed to read it.
@@ -103,7 +112,7 @@ define_class!(
         fn window_will_close(&self, _n: &NSNotification) {
             self.leave_job();
             NSApplication::sharedApplication(self.mtm())
-                .setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+                .setActivationPolicy(crate::prefs::idle_policy());
         }
     }
 
@@ -139,6 +148,20 @@ define_class!(
             if let Some(id) = self.selected_id() {
                 self.guard(|| self.enqueue(&[id]));
             }
+        }
+
+        #[unsafe(method(jobStop:))]
+        fn job_stop(&self, _sender: Option<&AnyObject>) {
+            // The job shown in the Overview (not the list's selected row: the
+            // two could differ, and then the button did nothing).
+            let Some(id) = self.selected_id() else { return };
+            self.guard(|| {
+                let cfg = AppConfig::load()?;
+                if let Some(row) = cfg.jobs.iter().position(|j| j.id == id) {
+                    self.stop_or_dequeue(row as isize)?;
+                }
+                Ok(())
+            });
         }
 
         #[unsafe(method(runAll:))]
@@ -184,7 +207,22 @@ define_class!(
 
         #[unsafe(method(openSettings:))]
         fn open_settings(&self, _sender: Option<&AnyObject>) {
-            self.show_main(Some(TAB_SETTINGS));
+            self.show_prefs();
+        }
+
+        #[unsafe(method(prefLanguage:))]
+        fn pref_language(&self, _sender: Option<&AnyObject>) {
+            self.language_changed();
+        }
+
+        #[unsafe(method(prefLogin:))]
+        fn pref_login(&self, _sender: Option<&AnyObject>) {
+            self.login_changed();
+        }
+
+        #[unsafe(method(prefChanged:))]
+        fn pref_changed(&self, _sender: Option<&AnyObject>) {
+            self.prefs_changed();
         }
 
         #[unsafe(method(openLog:))]
@@ -234,7 +272,7 @@ define_class!(
         #[unsafe(method(settingsChooseSource:))]
         fn settings_choose_source(&self, _sender: Option<&AnyObject>) {
             self.guard(|| {
-                let Some(dir) = self.choose_folder("Какую папку защищать? Обычно это папка внутри iCloud Drive.")
+                let Some(dir) = self.choose_folder(t("Какую папку защищать? Обычно это папка внутри iCloud Drive."))
                 else {
                     return Ok(());
                 };
@@ -250,8 +288,8 @@ define_class!(
         #[unsafe(method(settingsChooseBackupFolder:))]
         fn settings_choose_backup_folder(&self, _sender: Option<&AnyObject>) {
             let Some(dir) = self.choose_folder(
-                "Выберите папку для бэкапа: на внешнем диске, NAS или в другом месте. \
-                 Пустую папку или папку с существующим бэкапом iBindle.",
+                t("Выберите папку для бэкапа: на внешнем диске, NAS или в другом месте. \
+                 Пустую папку или папку с существующим бэкапом iBindle."),
             ) else {
                 return;
             };
@@ -269,6 +307,17 @@ define_class!(
         fn settings_choose_mirror(&self, _sender: Option<&AnyObject>) {
             self.guard(|| self.choose_mirror());
             self.refill(|ui, job| ui.fill_mirror(job));
+        }
+
+        #[unsafe(method(settingsScheduleKind:))]
+        fn settings_schedule_kind(&self, _sender: Option<&AnyObject>) {
+            self.with_settings(|ui| ui.schedule_kind_changed());
+            self.guard(|| self.save_schedule());
+        }
+
+        #[unsafe(method(settingsSchedule:))]
+        fn settings_schedule(&self, _sender: Option<&AnyObject>) {
+            self.guard(|| self.save_schedule());
         }
 
         #[unsafe(method(settingsChangePolicy:))]
@@ -311,9 +360,9 @@ define_class!(
             let running = self.ivars().shared.status.lock().unwrap().running.is_some();
             if running {
                 let answer = self.alert(
-                    "Идёт работа",
-                    "Если выйти сейчас, текущая пачка не сохранится. Ничего не потеряется: при следующем запуске работа продолжится с последнего сохранённого места, а скачанные файлы вернутся в iCloud.",
-                    &["Остановить и выйти", "Отмена"],
+                    t("Идёт работа"),
+                    t("Если выйти сейчас, текущая пачка не сохранится. Ничего не потеряется: при следующем запуске работа продолжится с последнего сохранённого места, а скачанные файлы вернутся в iCloud."),
+                    &[t("Остановить и выйти"), t("Отмена")],
                     NSAlertStyle::Warning,
                     None,
                 );
@@ -328,6 +377,7 @@ define_class!(
 
         #[unsafe(method(tick:))]
         fn tick(&self, _timer: &NSTimer) {
+            self.run_scheduled();
             self.start_next_queued();
             self.refresh();
         }
@@ -369,8 +419,10 @@ impl Delegate {
     fn setup(&self) {
         let mtm = self.mtm();
         let app = NSApplication::sharedApplication(mtm);
-        // Menu bar icon; the main window turns the app into a regular one while open.
-        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        // Menu bar icon (and a Dock icon if the settings say so); the main window
+        // turns the app into a regular one while open.
+        app.setActivationPolicy(crate::prefs::idle_policy());
+        crate::prefs::request_notification_permission();
         install_main_menu(mtm, self.target());
 
         let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
@@ -379,16 +431,21 @@ impl Delegate {
         }
         let menu = NSMenu::new(mtm);
         menu.setAutoenablesItems(false);
-        let run_all = self.item("Запустить все задания", Some(sel!(runAll:)), "play.circle");
-        let stop = self.item("Остановить", Some(sel!(stop:)), "stop.circle");
+        let run_all = self.item(
+            t("Запустить все задания"),
+            Some(sel!(runAll:)),
+            "play.circle",
+        );
+        let stop = self.item(t("Остановить"), Some(sel!(stop:)), "stop.circle");
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         menu.addItem(&run_all);
         menu.addItem(&stop);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        menu.addItem(&self.item("Открыть iBindle…", Some(sel!(openMain:)), "macwindow"));
-        menu.addItem(&self.item("Открыть журнал", Some(sel!(openLog:)), "doc.text"));
+        menu.addItem(&self.item(t("Открыть iBindle…"), Some(sel!(openMain:)), "macwindow"));
+        menu.addItem(&self.item(t("Открыть журнал"), Some(sel!(openLog:)), "doc.text"));
+        menu.addItem(&self.item(t("Настройки…"), Some(sel!(openSettings:)), "gearshape"));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        menu.addItem(&self.item("Выйти из iBindle", Some(sel!(quit:)), "power"));
+        menu.addItem(&self.item(t("Выйти из iBindle"), Some(sel!(quit:)), "power"));
         item.setMenu(Some(&menu));
 
         let iv = self.ivars();
@@ -452,7 +509,7 @@ impl Delegate {
             }
             let mut new = vec![];
             if cfg.jobs.is_empty() {
-                new.push(self.item("Заданий пока нет", None, "tray"));
+                new.push(self.item(t("Заданий пока нет"), None, "tray"));
             }
             for _ in &cfg.jobs {
                 new.push(self.item("", None, ""));
@@ -475,9 +532,9 @@ impl Delegate {
         if let Some(it) = iv.stop_item.get() {
             it.setEnabled(running && stops < 2);
             it.setTitle(&NSString::from_str(if stops == 0 {
-                "Остановить"
+                t("Остановить")
             } else {
-                "Прервать немедленно"
+                t("Прервать немедленно")
             }));
         }
         if let Some(item) = iv.status_item.get()
@@ -491,9 +548,13 @@ impl Delegate {
         let iv = self.ivars();
         let main = iv.main.borrow();
         let Some(ui) = main.as_ref() else { return };
-        let (running, queue) = {
+        let (running, queue, stops) = {
             let s = iv.shared.status.lock().unwrap();
-            (s.running_job().map(str::to_string), s.queue.clone())
+            (
+                s.running_job().map(str::to_string),
+                s.queue.clone(),
+                s.stop_requests,
+            )
         };
         ui.set_rows(
             lines
@@ -501,7 +562,8 @@ impl Delegate {
                 .zip(&cfg.jobs)
                 .map(|((name, (text, symbol)), job)| Row {
                     name: name.clone(),
-                    status: format!("{} {text}", symbol_char(symbol)),
+                    status: text.clone(),
+                    symbol,
                     state: if running.as_deref() == Some(job.id.as_str()) {
                         RowState::Running
                     } else if queue.contains(&job.id) {
@@ -525,62 +587,90 @@ impl Delegate {
         let source = job
             .source
             .as_deref()
-            .map_or("весь iCloud Drive".to_string(), friendly_path);
+            .map_or(t("весь iCloud Drive").to_string(), friendly_path);
         o.source
-            .setStringValue(&NSString::from_str(&format!("Что: {source}")));
+            .setStringValue(&NSString::from_str(&tr!("Что: {}", source)));
         o.dest
-            .setStringValue(&NSString::from_str(&format!("Куда: {}", dest_text(&job))));
-        let hist = History::load();
-        let (last, symbol) = crate::state::idle_line(&job, &hist);
-        o.last.setStringValue(&NSString::from_str(&format!(
-            "{} {last}",
-            symbol_char(symbol)
-        )));
-        let (is_running, queued) = {
-            let s = iv.shared.status.lock().unwrap();
-            (
-                s.running_job() == Some(job.id.as_str()),
-                s.queue.iter().position(|q| *q == job.id),
-            )
-        };
+            .setStringValue(&NSString::from_str(&tr!("Куда: {}", dest_text(&job))));
+        o.schedule
+            .setStringValue(&NSString::from_str(&schedule_text(&job)));
+
+        // Both sections are always shown (hiding views inside a stack view
+        // drops their layout constraints and made the panel jump).
+        let is_running = running.as_deref() == Some(job.id.as_str());
+        let queued = queue.iter().position(|q| *q == job.id);
         let live = if is_running { iv.shared.live() } else { None };
-        match (&live, queued) {
-            (Some(l), _) => {
-                o.phase.setStringValue(&NSString::from_str(&l.phase));
-                o.details.setStringValue(&NSString::from_str(&l.details));
-                o.progress.setHidden(false);
-                o.progress.setDoubleValue(l.fraction.unwrap_or(0.0));
-            }
-            (None, Some(n)) => {
-                o.phase.setStringValue(&NSString::from_str(&format!(
-                    "В очереди: {}-е, запустится после текущего задания",
+        let (phase, details, fraction) = match (&live, queued) {
+            (Some(l), _) => (l.phase.clone(), l.details.clone(), Some(l.fraction)),
+            (None, Some(n)) => (
+                tr!(
+                    "В очереди ({}-е): запустится, когда закончится текущее задание",
                     n + 1
-                )));
-                o.details.setStringValue(&NSString::from_str(""));
-                o.progress.setHidden(true);
+                ),
+                String::new(),
+                None,
+            ),
+            (None, None) => (t("Не выполняется").to_string(), String::new(), None),
+        };
+        o.phase.setStringValue(&NSString::from_str(&phase));
+        o.details.setStringValue(&NSString::from_str(&details));
+        // Safe to hide: the details label has no constraints outside its stack.
+        o.details.setHidden(details.is_empty());
+        match fraction {
+            Some(Some(f)) => {
+                o.progress.setHidden(false);
+                o.progress_height.setConstant(20.0);
+                o.progress.setIndeterminate(false);
+                o.progress.setDoubleValue(f);
             }
-            (None, None) => {
-                o.phase.setStringValue(&NSString::from_str(""));
-                o.details.setStringValue(&NSString::from_str(""));
+            Some(None) => {
+                o.progress.setHidden(false);
+                o.progress_height.setConstant(20.0);
+                o.progress.setIndeterminate(true);
+                // SAFETY: the sender argument is unused by AppKit.
+                unsafe { o.progress.startAnimation(None) };
+            }
+            None => {
                 o.progress.setHidden(true);
+                o.progress_height.setConstant(0.0);
             }
         }
-        let stops = iv.shared.status.lock().unwrap().stop_requests;
+
+        let hist = History::load();
+        let (mut last, symbol) = crate::state::idle_line(&job, &hist);
+        if (symbol == "clock") && (is_running || queued.is_some()) {
+            last = t("ещё не было — это первый запуск").into();
+        }
+        o.last.setStringValue(&NSString::from_str(&last));
+        set_status_icon(&o.last_icon, symbol);
+
         o.run
             .setEnabled(job.configured() && !is_running && queued.is_none());
-        o.run.setTitle(&NSString::from_str(if job.configured() {
-            "Запустить"
-        } else {
-            "Запустить (сначала настроить)"
-        }));
-        o.stop.setEnabled(is_running && stops < 2);
+        crate::restore::set_button_title(
+            &o.run,
+            if job.configured() {
+                t("Запустить")
+            } else {
+                t("Запустить (сначала настроить)")
+            },
+        );
+        o.stop
+            .setEnabled((is_running && stops < 2) || queued.is_some());
+        crate::restore::set_button_title(
+            &o.stop,
+            if queued.is_some() {
+                t("Убрать из очереди")
+            } else {
+                t("Остановить")
+            },
+        );
     }
 
     /// Runs an action and shows any error in an alert.
     fn guard(&self, f: impl FnOnce() -> Result<()>) {
         if let Err(e) = f() {
             self.alert(
-                "Ошибка",
+                t("Ошибка"),
                 &format!("{e:#}"),
                 &["OK"],
                 NSAlertStyle::Critical,
@@ -616,6 +706,110 @@ impl Delegate {
         (r - NSAlertFirstButtonReturn).max(0) as usize
     }
 
+    /// Opens the app's settings window (building it the first time).
+    fn show_prefs(&self) {
+        let mtm = self.mtm();
+        if self.ivars().prefs.borrow().is_none() {
+            *self.ivars().prefs.borrow_mut() = Some(crate::prefs::build(mtm, self.target()));
+        }
+        let prefs = self.ivars().prefs.borrow();
+        let ui = prefs.as_ref().unwrap();
+        ui.sync();
+        #[allow(deprecated)]
+        NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+        ui.window.makeKeyAndOrderFront(None);
+    }
+
+    fn prefs_changed(&self) {
+        match self.ivars().prefs.borrow().as_ref() {
+            Some(u) => u.save_simple(),
+            None => return,
+        }
+        // The Dock icon: change it now unless the main window is open
+        // (an open main window always has one).
+        let main_open = self
+            .ivars()
+            .main
+            .borrow()
+            .as_ref()
+            .is_some_and(|m| m.window.isVisible());
+        if !main_open {
+            NSApplication::sharedApplication(self.mtm())
+                .setActivationPolicy(crate::prefs::idle_policy());
+            // Switching to a menu bar app hides the app; keep the settings in front.
+            self.show_prefs();
+        }
+        crate::prefs::request_notification_permission();
+    }
+
+    fn login_changed(&self) {
+        let on = match self.ivars().prefs.borrow().as_ref() {
+            Some(ui) => crate::prefs::is_on(&ui.login),
+            None => return,
+        };
+        match crate::prefs::set_opens_at_login(on) {
+            Ok(false) => {}
+            Ok(true) => {
+                let answer = self.alert(
+                    t("Нужно разрешение macOS"),
+                    t("Разрешите iBindle в «Системные настройки → Основные → Объекты входа»."),
+                    &[t("Открыть Системные настройки"), t("Позже")],
+                    NSAlertStyle::Informational,
+                    None,
+                );
+                if answer == 0 {
+                    crate::prefs::open_login_items_settings();
+                }
+            }
+            Err(e) => {
+                self.info(t("Не удалось изменить автозапуск"), &format!("{e:#}"));
+            }
+        }
+        if let Some(ui) = self.ivars().prefs.borrow().as_ref() {
+            ui.sync();
+        }
+    }
+
+    fn language_changed(&self) {
+        use crate::i18n::{save_choice, saved_choice};
+        let Some(chosen) = self
+            .ivars()
+            .prefs
+            .borrow()
+            .as_ref()
+            .map(|u| u.chosen_language())
+        else {
+            return;
+        };
+        if chosen == saved_choice() {
+            return;
+        }
+        save_choice(chosen);
+        // What the interface will be after a restart.
+        let new_lang = chosen.unwrap_or_else(crate::i18n::system_lang);
+        if new_lang == crate::i18n::lang() {
+            return;
+        }
+        if self.ivars().shared.status.lock().unwrap().running.is_some() {
+            self.info(
+                t("Язык поменяется после перезапуска"),
+                t("Сейчас идёт задание. Новый язык включится при следующем запуске iBindle."),
+            );
+            return;
+        }
+        let restart = self.alert(
+            t("Язык поменяется после перезапуска"),
+            t("Перезапустить iBindle сейчас?"),
+            &[t("Перезапустить"), t("Позже")],
+            NSAlertStyle::Informational,
+            None,
+        );
+        if restart == 0 {
+            relaunch();
+            NSApplication::sharedApplication(self.mtm()).terminate(None);
+        }
+    }
+
     fn info(&self, title: &str, text: &str) {
         self.alert(title, text, &["OK"], NSAlertStyle::Informational, None);
     }
@@ -633,21 +827,21 @@ impl Delegate {
                 NSSecureTextField::alloc(mtm),
                 NSRect::new(NSPoint::new(0.0, height - 24.0), NSSize::new(280.0, 24.0)),
             );
-            first.setPlaceholderString(Some(ns_string!("Пароль")));
+            first.setPlaceholderString(Some(&*NSString::from_str(t("Пароль"))));
             view.addSubview(&first);
             let second = confirm.then(|| {
                 let f = NSSecureTextField::initWithFrame(
                     NSSecureTextField::alloc(mtm),
                     NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(280.0, 24.0)),
                 );
-                f.setPlaceholderString(Some(ns_string!("Ещё раз")));
+                f.setPlaceholderString(Some(&*NSString::from_str(t("Ещё раз"))));
                 view.addSubview(&f);
                 f
             });
             if self.alert(
                 title,
                 text,
-                &["OK", "Отмена"],
+                &["OK", t("Отмена")],
                 NSAlertStyle::Informational,
                 Some(&view),
             ) != 0
@@ -656,15 +850,15 @@ impl Delegate {
             }
             let p1 = first.stringValue().to_string();
             if p1.is_empty() {
-                self.info("Пустой пароль", "Введите пароль.");
+                self.info(t("Пустой пароль"), t("Введите пароль."));
                 continue;
             }
             if let Some(f) = second
                 && f.stringValue().to_string() != p1
             {
                 self.info(
-                    "Пароли не совпадают",
-                    "Введите одинаковый пароль в оба поля.",
+                    t("Пароли не совпадают"),
+                    t("Введите одинаковый пароль в оба поля."),
                 );
                 continue;
             }
@@ -681,7 +875,7 @@ impl Delegate {
         panel.setCanChooseFiles(false);
         panel.setCanCreateDirectories(true);
         panel.setMessage(Some(&NSString::from_str(message)));
-        panel.setPrompt(Some(ns_string!("Выбрать")));
+        panel.setPrompt(Some(&*NSString::from_str(t("Выбрать"))));
         if panel.runModal() != NSModalResponseOK {
             return None;
         }
@@ -692,39 +886,48 @@ impl Delegate {
     /// The mandatory, explicit choice of what happens to deleted files.
     fn ask_policy(&self) -> Option<DeletedPolicy> {
         let mtm = self.mtm();
-        let (question, body) = POLICY_EXPLANATION
-            .split_once("\n\n")
-            .unwrap_or(("", POLICY_EXPLANATION));
+        let explanation = if crate::i18n::is_ru() {
+            POLICY_EXPLANATION
+        } else {
+            POLICY_EXPLANATION_EN
+        };
+        let (question, body) = explanation.split_once("\n\n").unwrap_or(("", explanation));
         loop {
             let days = NSTextField::initWithFrame(
                 NSTextField::alloc(mtm),
                 NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(120.0, 24.0)),
             );
             days.setStringValue(ns_string!("30"));
-            let text = format!("{body}\n\nСрок хранения архива, дней (для первого варианта):");
+            let text = tr!(
+                "{}\n\nСрок хранения архива, дней (для первого варианта):",
+                body
+            );
             match self.alert(
                 question,
                 &text,
                 &[
-                    "Архив на указанный срок",
-                    "Хранить всегда",
-                    "Удалять сразу…",
-                    "Отмена",
+                    t("Архив на указанный срок"),
+                    t("Хранить всегда"),
+                    t("Удалять сразу…"),
+                    t("Отмена"),
                 ],
                 NSAlertStyle::Warning,
                 Some(&days),
             ) {
                 0 => match days.stringValue().to_string().trim().parse::<u32>() {
                     Ok(d) if d >= 1 => return Some(DeletedPolicy::Archive { days: d }),
-                    _ => self.info("Неверный срок", "Введите целое число дней, не меньше 1."),
+                    _ => self.info(
+                        t("Неверный срок"),
+                        t("Введите целое число дней, не меньше 1."),
+                    ),
                 },
                 1 => return Some(DeletedPolicy::Keep),
                 2 => {
                     let sure = self.alert(
-                        "Удалять сразу?",
-                        "Если файл удалят в iCloud — случайно, по ошибке синхронизации или злонамеренно, — \
-                         при следующем запуске он будет удалён и из копии. Восстановить его будет неоткуда.",
-                        &["Отмена", "Да, удалять сразу"],
+                        t("Удалять сразу?"),
+                        t("Если файл удалят в iCloud — случайно, по ошибке синхронизации или злонамеренно, — \
+                         при следующем запуске он будет удалён и из копии. Восстановить его будет неоткуда."),
+                        &[t("Отмена"), t("Да, удалять сразу")],
                         NSAlertStyle::Critical,
                         None,
                     );
@@ -812,6 +1015,15 @@ impl Delegate {
         if new == self.selected_id() {
             return;
         }
+        // Nothing selected (e.g. while the list reloads) but the job still
+        // exists: keep showing it and select its row again.
+        if new.is_none()
+            && let Some(id) = self.selected_id()
+            && let Some(i) = cfg.jobs.iter().position(|j| j.id == id)
+        {
+            self.select_job_row(i);
+            return;
+        }
         self.leave_job();
         // The Restore tab shows one job's snapshots at a time.
         let other = self
@@ -851,9 +1063,9 @@ impl Delegate {
             return;
         }
         let answer = self.alert(
-            &format!("Сохранить изменения в задании «{}»?", job.name),
-            "Изменения в настройках этого задания ещё не сохранены.",
-            &["Сохранить", "Не сохранять"],
+            &tr!("Сохранить изменения в задании «{}»?", job.name),
+            t("Изменения в настройках этого задания ещё не сохранены."),
+            &[t("Сохранить"), t("Не сохранять")],
             NSAlertStyle::Warning,
             None,
         );
@@ -886,7 +1098,7 @@ impl Delegate {
         let Some(job) = self.selected_job() else {
             return Ok(());
         };
-        let Some(name) = self.ask_text("Переименовать задание", "Новое название:", &job.name)
+        let Some(name) = self.ask_text("Переименовать задание", t("Новое название:"), &job.name)
         else {
             return Ok(());
         };
@@ -911,7 +1123,7 @@ impl Delegate {
         if self.alert(
             title,
             text,
-            &["Сохранить", "Отмена"],
+            &[t("Сохранить"), t("Отмена")],
             NSAlertStyle::Informational,
             Some(&field),
         ) != 0
@@ -951,12 +1163,12 @@ impl Delegate {
 
     fn add_job(&self) -> Result<()> {
         let kind = match self.alert(
-            "Новое задание",
-            "Снапшоты — зашифрованный бэкап с историей версий: можно вернуть файл, каким он был \
+            t("Новое задание"),
+            t("Снапшоты — зашифрованный бэкап с историей версий: можно вернуть файл, каким он был \
              неделю или месяц назад. Хранится в папке, на NAS или в облаке (S3, WebDAV, SFTP).\n\n\
              Зеркало — обычная копия файлов, которую видно в Finder. Без шифрования и истории \
-             версий; удалённые в iCloud файлы уходят в архив.",
-            &["Снапшоты", "Зеркало", "Отмена"],
+             версий; удалённые в iCloud файлы уходят в архив."),
+            &[t("Снапшоты"), t("Зеркало"), t("Отмена")],
             NSAlertStyle::Informational,
             None,
         ) {
@@ -966,8 +1178,8 @@ impl Delegate {
         };
         let mut cfg = AppConfig::load()?;
         let base = match kind {
-            JobKind::Snapshots => "Снапшоты",
-            JobKind::Mirror => "Зеркало",
+            JobKind::Snapshots => t("Снапшоты"),
+            JobKind::Mirror => t("Зеркало"),
         };
         let n = cfg.jobs.iter().filter(|j| j.kind == kind).count() + 1;
         let name = if n == 1 {
@@ -992,20 +1204,23 @@ impl Delegate {
         };
         if self.ivars().shared.status.lock().unwrap().is_busy(&job.id) {
             bail!(
-                "Задание «{}» сейчас выполняется или стоит в очереди. Сначала остановите его.",
-                job.name
+                "{}",
+                tr!(
+                    "Задание «{}» сейчас выполняется или стоит в очереди. Сначала остановите его.",
+                    job.name
+                )
             );
         }
         let what = match job.kind {
-            JobKind::Snapshots => {
-                "Сам бэкап в хранилище не удаляется: его можно снова подключить к новому заданию."
-            }
-            JobKind::Mirror => "Папка зеркала и её файлы не удаляются.",
+            JobKind::Snapshots => t(
+                "Сам бэкап в хранилище не удаляется: его можно снова подключить к новому заданию.",
+            ),
+            JobKind::Mirror => t("Папка зеркала и её файлы не удаляются."),
         };
         if self.alert(
-            &format!("Удалить задание «{}»?", job.name),
+            &tr!("Удалить задание «{}»?", job.name),
             what,
-            &["Удалить", "Отмена"],
+            &[t("Удалить"), t("Отмена")],
             NSAlertStyle::Warning,
             None,
         ) != 0
@@ -1057,11 +1272,74 @@ impl Delegate {
     }
 
     /// Changes a job saved in the config.
+    fn save_schedule(&self) -> Result<()> {
+        let Some(id) = self.selected_id() else {
+            return Ok(());
+        };
+        let mut schedule = None;
+        self.with_settings(|ui| schedule = Some(ui.read_schedule()));
+        let Some(schedule) = schedule else {
+            return Ok(());
+        };
+        self.update_job(&id, |j| {
+            if j.schedule != schedule {
+                j.schedule = schedule;
+                j.schedule_since = crate::state::unix_now();
+            }
+        })?;
+        self.refresh();
+        Ok(())
+    }
+
+    /// Queues the jobs whose scheduled time has come (checked every few
+    /// seconds by the timer).
+    fn run_scheduled(&self) {
+        let now = ibindle_core::jiff::Timestamp::now();
+        {
+            let mut last = self.ivars().schedule_checked.borrow_mut();
+            if last.is_some_and(|t| now.as_second() - t < 15) {
+                return;
+            }
+            *last = Some(now.as_second());
+        }
+        let Ok(cfg) = AppConfig::load() else { return };
+        let hist = History::load();
+        let tz = ibindle_core::jiff::tz::TimeZone::system();
+        let mut due = vec![];
+        for job in cfg.jobs.iter().filter(|j| j.configured()) {
+            let last = hist.jobs.get(&job.id).map(|r| r.finished_unix);
+            let Some(at) = job.schedule.next_run(job.schedule_since, last, &tz) else {
+                continue;
+            };
+            if at > now {
+                continue;
+            }
+            // Queue each scheduled run once (the run then updates `last`).
+            let mut started = self.ivars().schedule_started.borrow_mut();
+            if started.get(&job.id) == Some(&at.as_second()) {
+                continue;
+            }
+            started.insert(job.id.clone(), at.as_second());
+            due.push(job.id.clone());
+        }
+        if !due.is_empty() {
+            let names: Vec<&str> = due
+                .iter()
+                .filter_map(|id| cfg.job(id).map(|j| j.name.as_str()))
+                .collect();
+            AppReporter {
+                shared: self.ivars().shared.clone(),
+            }
+            .line(&format!("Scheduled run: {}", names.join(", ")));
+            self.guard(|| self.enqueue(&due));
+        }
+    }
+
     fn update_job(&self, id: &str, f: impl FnOnce(&mut JobCfg)) -> Result<()> {
         let mut cfg = AppConfig::load()?;
         let job = cfg
             .job_mut(id)
-            .ok_or_else(|| anyhow!("задание не найдено"))?;
+            .ok_or_else(|| anyhow!("{}", tr!("задание не найдено")))?;
         f(job);
         cfg.save()
     }
@@ -1085,15 +1363,21 @@ impl Delegate {
     ) -> Result<()> {
         for other in cfg.jobs.iter().filter(|o| o.id != job.id) {
             if other.dest_key().as_deref() == Some(key) {
-                bail!("Это место уже использует задание «{}».", other.name);
+                bail!(
+                    "{}",
+                    tr!("Это место уже использует задание «{}».", other.name)
+                );
             }
             if let (Some(a), Some(b)) = (local, other.local_dest())
                 && overlaps(a, &b)
             {
                 bail!(
-                    "Это место пересекается с местом задания «{}» ({}): папки не должны быть вложены друг в друга.",
-                    other.name,
-                    b.display()
+                    "{}",
+                    tr!(
+                        "Это место пересекается с местом задания «{}» ({}): папки не должны быть вложены друг в друга.",
+                        other.name,
+                        b.display()
+                    )
                 );
             }
         }
@@ -1108,12 +1392,15 @@ impl Delegate {
                     && overlaps(a, &src)
                 {
                     bail!(
-                        "Это место не может быть внутри защищаемой папки iCloud{} (или содержать её).",
-                        if j.id == job.id {
-                            String::new()
-                        } else {
-                            format!(" задания «{}»", j.name)
-                        }
+                        "{}",
+                        tr!(
+                            "Это место не может быть внутри защищаемой папки iCloud{} (или содержать её).",
+                            if j.id == job.id {
+                                String::new()
+                            } else {
+                                tr!(" задания «{}»", j.name)
+                            }
+                        )
                     );
                 }
             }
@@ -1131,7 +1418,10 @@ impl Delegate {
         };
         if self.ivars().shared.status.lock().unwrap().is_busy(&job.id) {
             bail!(
-                "Задание выполняется или стоит в очереди: дождитесь окончания или остановите его."
+                "{}",
+                tr!(
+                    "Задание выполняется или стоит в очереди: дождитесь окончания или остановите его."
+                )
             );
         }
         let mut new = job.clone();
@@ -1143,9 +1433,12 @@ impl Delegate {
                 && overlaps(&d, &source)
             {
                 bail!(
-                    "Эта папка пересекается с местом хранения задания «{}» ({}).",
-                    j.name,
-                    d.display()
+                    "{}",
+                    tr!(
+                        "Эта папка пересекается с местом хранения задания «{}» ({}).",
+                        j.name,
+                        d.display()
+                    )
                 );
             }
         }
@@ -1154,11 +1447,8 @@ impl Delegate {
             && s.source != source
         {
             self.info(
-                "Папка зеркала отключена",
-                &format!(
-                    "Папка {} содержит копию другой папки. Для новой папки выберите новое место для зеркала.",
-                    dest.display()
-                ),
+                t("Папка зеркала отключена"),
+                &tr!("Папка {} содержит копию другой папки. Для новой папки выберите новое место для зеркала.", dest.display()),
             );
             new.mirror = None;
         }
@@ -1184,11 +1474,12 @@ impl Delegate {
             let pw = match candidate.take() {
                 Some(p) => p,
                 None => {
-                    let text = format!(
-                        "{note}Введите пароль от бэкапа в {}. Он будет сохранён в Связке ключей.",
+                    let text = tr!(
+                        "{}Введите пароль от бэкапа в {}. Он будет сохранён в Связке ключей.",
+                        note,
                         bare.display()
                     );
-                    match self.ask_password("Пароль бэкапа", &text, false) {
+                    match self.ask_password(t("Пароль бэкапа"), &text, false) {
                         Some(p) => p,
                         None => return Ok(None),
                     }
@@ -1202,12 +1493,17 @@ impl Delegate {
                     return Ok(Some(pw));
                 }
                 Err(e) if is_wrong_password(&e) => {
-                    note = "Пароль не подошёл. ".into();
+                    note = t("Пароль не подошёл. ").into();
                 }
-                Err(e) => return Err(anyhow!("Не удалось открыть бэкап: {e:#}")),
+                Err(e) => {
+                    return Err(anyhow!(
+                        "{}",
+                        tr!("Не удалось открыть бэкап: {}", format!("{:#}", e))
+                    ));
+                }
             }
         }
-        bail!("Пароль не подошёл.")
+        bail!("{}", tr!("Пароль не подошёл."))
     }
 
     fn set_settings_status(&self, text: &str) {
@@ -1232,24 +1528,30 @@ impl Delegate {
             spec_key(&b)
         };
         self.check_dest(&cfg, &job, local.as_deref(), &bare_key)?;
-        self.set_settings_status("Проверяю доступ…");
-        let exists = full
-            .exists()
-            .map_err(|e| anyhow!("Не удалось связаться с хранилищем: {e:#}"))?;
+        self.set_settings_status(t("Проверяю доступ…"));
+        let exists = full.exists().map_err(|e| {
+            anyhow!(
+                "{}",
+                tr!("Не удалось связаться с хранилищем: {}", format!("{:#}", e))
+            )
+        })?;
         let pw = if exists {
             let Some(pw) = self.ask_password(
-                "Существующий бэкап",
-                "Здесь уже есть бэкап. Введите его пароль.",
+                t("Существующий бэкап"),
+                t("Здесь уже есть бэкап. Введите его пароль."),
                 false,
             ) else {
-                self.set_settings_status("Отменено.");
+                self.set_settings_status(t("Отменено."));
                 return Ok(());
             };
             full.open(&pw).map_err(|e| {
                 if is_wrong_password(&e) {
-                    anyhow!("Пароль не подошёл.")
+                    anyhow!("{}", tr!("Пароль не подошёл."))
                 } else {
-                    anyhow!("Не удалось открыть бэкап: {e:#}")
+                    anyhow!(
+                        "{}",
+                        tr!("Не удалось открыть бэкап: {}", format!("{:#}", e))
+                    )
                 }
             })?;
             pw
@@ -1261,37 +1563,38 @@ impl Delegate {
                 let sub = dir.join(BACKUP_SUBFOLDER);
                 if sub.exists() && !is_empty_dir(&sub)? {
                     bail!(
-                        "В папке {} уже есть непустая папка «{BACKUP_SUBFOLDER}», но бэкапа в ней нет. \
+                        "{}",
+                        tr!(
+                            "В папке {} уже есть непустая папка «{}», но бэкапа в ней нет. \
                          Выберите другую папку.",
-                        dir.display()
+                            dir.display(),
+                            BACKUP_SUBFOLDER
+                        )
                     );
                 }
                 let choice = self.alert(
-                    "В этой папке уже есть другие файлы",
-                    &format!(
-                        "Бэкап хранится в отдельной папке, чтобы не смешиваться с вашими файлами.\n\n\
-                         Создать для него папку «{BACKUP_SUBFOLDER}» внутри {}?",
-                        dir.display()
-                    ),
-                    &["Создать папку", "Выбрать другую…"],
+                    t("В этой папке уже есть другие файлы"),
+                    &tr!("Бэкап хранится в отдельной папке, чтобы не смешиваться с вашими файлами.\n\n\
+                         Создать для него папку «{}» внутри {}?", BACKUP_SUBFOLDER, dir.display()),
+                    &[t("Создать папку"), t("Выбрать другую…")],
                     NSAlertStyle::Informational,
                     None,
                 );
                 if choice != 0 {
-                    self.set_settings_status("Выберите другую папку для бэкапа.");
+                    self.set_settings_status(t("Выберите другую папку для бэкапа."));
                     return Ok(());
                 }
                 self.with_settings(|ui| ui.set_backup_folder(&sub));
                 return self.connect_backup();
             }
             let Some(pw) = self.ask_password(
-                "Пароль для нового бэкапа",
-                "Бэкап будет зашифрован этим паролем. Сохраните его в надёжном месте (например, в менеджере паролей): \
+                t("Пароль для нового бэкапа"),
+                t("Бэкап будет зашифрован этим паролем. Сохраните его в надёжном месте (например, в менеджере паролей): \
                  если пароль потерять, восстановить файлы не сможет никто, включая разработчиков. \
-                 На этом Mac пароль будет храниться в Связке ключей.",
+                 На этом Mac пароль будет храниться в Связке ключей."),
                 true,
             ) else {
-                self.set_settings_status("Отменено.");
+                self.set_settings_status(t("Отменено."));
                 return Ok(());
             };
             full.init(&pw)?;
@@ -1307,9 +1610,9 @@ impl Delegate {
         }
         self.refill(|ui, job| ui.fill_backup(job));
         self.set_settings_status(if exists {
-            "Подключено к существующему бэкапу."
+            t("Подключено к существующему бэкапу.")
         } else {
-            "Создан новый бэкап."
+            t("Создан новый бэкап.")
         });
         Ok(())
     }
@@ -1318,20 +1621,68 @@ impl Delegate {
         let Some(job) = self.selected_job() else {
             return Ok(());
         };
-        let Some(dir) = self.choose_folder(
+        let Some(dir) = self.choose_folder(t(
             "Выберите папку для зеркала: на внешнем диске, флешке или сетевом диске. \
              В ней появится обычная копия выбранной папки iCloud.",
-        ) else {
+        )) else {
             return Ok(());
         };
+        let mut dir = dir;
+        if mirror::has_repository(&dir) {
+            bail!(
+                "{}",
+                tr!(
+                    "В папке {} лежит зашифрованный бэкап (снапшоты). Зеркало в ней его уничтожило бы: \
+                 зеркало убирает всё, чего нет в iCloud. Выберите для зеркала другую, пустую папку.",
+                    dir.display()
+                )
+            );
+        }
+        if mirror::load_settings(&dir)?.is_none() && !is_empty_dir(&dir)? {
+            // Not a mirror yet, and other files are there: they would be moved
+            // to the archive (or deleted) as "gone from iCloud". Use a subfolder.
+            let sub = dir.join(MIRROR_SUBFOLDER);
+            if sub.exists() && mirror::load_settings(&sub)?.is_none() && !is_empty_dir(&sub)? {
+                bail!(
+                    "{}",
+                    tr!(
+                        "В папке {} уже есть непустая папка «{}», и это не зеркало. \
+                     Выберите другую папку.",
+                        dir.display(),
+                        MIRROR_SUBFOLDER
+                    )
+                );
+            }
+            let choice = self.alert(
+                t("В этой папке уже есть другие файлы"),
+                &tr!(
+                    "Зеркало должно лежать в отдельной папке: всё, чего нет в iCloud, оно убирает \
+                     в архив или удаляет — и ваши файлы тоже.\n\n\
+                     Создать для зеркала папку «{}» внутри {}?",
+                    MIRROR_SUBFOLDER,
+                    dir.display()
+                ),
+                &[t("Создать папку"), t("Отмена")],
+                NSAlertStyle::Warning,
+                None,
+            );
+            if choice != 0 {
+                return Ok(());
+            }
+            std::fs::create_dir_all(&sub)?;
+            dir = sub;
+        }
         let cfg = AppConfig::load()?;
         self.check_dest(&cfg, &job, Some(&dir), &dir.display().to_string())?;
         let source = job.source_root()?;
         match mirror::load_settings(&dir)? {
             Some(s) if s.source != source => {
                 bail!(
-                    "Эта папка уже используется как зеркало для {}.",
-                    s.source.display()
+                    "{}",
+                    tr!(
+                        "Эта папка уже используется как зеркало для {}.",
+                        s.source.display()
+                    )
                 )
             }
             Some(_) => {}
@@ -1361,7 +1712,10 @@ impl Delegate {
             return Ok(());
         };
         let Some(dest) = job.mirror.clone() else {
-            self.info("Папка не выбрана", "Сначала выберите папку для зеркала.");
+            self.info(
+                t("Папка не выбрана"),
+                t("Сначала выберите папку для зеркала."),
+            );
             return Ok(());
         };
         let Some(policy) = self.ask_policy() else {
@@ -1375,6 +1729,24 @@ impl Delegate {
                 source: job.source_root()?,
             },
         )?;
+        Ok(())
+    }
+
+    /// Stops the job in that row if it runs, or takes it out of the queue.
+    fn stop_or_dequeue(&self, row: isize) -> Result<()> {
+        let cfg = AppConfig::load()?;
+        let Some(job) = usize::try_from(row).ok().and_then(|r| cfg.jobs.get(r)) else {
+            return Ok(());
+        };
+        let shared = &self.ivars().shared;
+        let running = shared.status.lock().unwrap().running_job() == Some(job.id.as_str());
+        if running {
+            let n = shared.cancel.request();
+            shared.status.lock().unwrap().stop_requests = n;
+        } else {
+            shared.status.lock().unwrap().queue.retain(|q| *q != job.id);
+        }
+        self.refresh();
         Ok(())
     }
 
@@ -1507,22 +1879,7 @@ impl Delegate {
                     Some(job.id.clone()),
                     move |rep, cancel| {
                         let o = run_mirror(native_cloud()?, &mcfg, rep, cancel)?;
-                        Ok(format!(
-                            "скопировано {}, в архив {}, удалено {}{}{}",
-                            o.copied,
-                            o.archived,
-                            o.deleted,
-                            if o.problems.is_empty() {
-                                String::new()
-                            } else {
-                                format!(", пропущено {}", o.problems.len())
-                            },
-                            if o.stopped {
-                                " (остановлено)"
-                            } else {
-                                ""
-                            }
-                        ))
+                        Ok(mirror_summary(&o))
                     },
                 );
             }
@@ -1546,19 +1903,19 @@ impl Delegate {
         if let Some(ui) = self.ivars().main.borrow().as_ref() {
             match (job.kind, job.configured()) {
                 (JobKind::Mirror, true) => ui.restore.show_message(
-                    "Зеркало — это обычная копия файлов. Чтобы что-то восстановить, \
+                    t("Зеркало — это обычная копия файлов. Чтобы что-то восстановить, \
                      откройте папку зеркала и скопируйте нужное. Удалённые в iCloud файлы \
-                     лежат там в папке «_Архив».",
+                     лежат там в папке архива («_Archive»)."),
                     true,
                     false,
                 ),
                 (_, false) => ui.restore.show_message(
-                    "Сначала настройте задание на вкладке «Настройки».",
+                    t("Сначала настройте задание на вкладке «Настройки»."),
                     false,
                     false,
                 ),
                 (JobKind::Snapshots, true) => ui.restore.show_message(
-                    "Нажмите «Открыть бэкап», чтобы увидеть снапшоты и выбрать, что восстановить.",
+                    t("Нажмите «Открыть бэкап», чтобы увидеть снапшоты и выбрать, что восстановить."),
                     false,
                     true,
                 ),
@@ -1587,7 +1944,7 @@ impl Delegate {
         if snaps.is_empty() {
             if let Some(ui) = self.ivars().main.borrow().as_ref() {
                 ui.restore.show_message(
-                    "В этом бэкапе ещё нет ни одного снапшота. Запустите задание на вкладке «Обзор».",
+                    t("В этом бэкапе ещё нет ни одного снапшота. Запустите задание на вкладке «Обзор»."),
                     false,
                     true,
                 );
@@ -1639,20 +1996,23 @@ impl Delegate {
         let Some(snap_id) = snap else { return Ok(()) };
         if self.ivars().shared.status.lock().unwrap().running.is_some() {
             bail!(
-                "Сейчас выполняется другое задание. Восстановление можно запустить, когда оно закончится (или остановите его)."
+                "{}",
+                tr!(
+                    "Сейчас выполняется другое задание. Восстановление можно запустить, когда оно закончится (или остановите его)."
+                )
             );
         }
         let Some(parent) =
-            self.choose_folder("Куда восстановить? Внутри будет создана новая папка.")
+            self.choose_folder(t("Куда восстановить? Внутри будет создана новая папка."))
         else {
             return Ok(());
         };
         let stamp = timestamp().replace(':', "-");
-        let dest = parent.join(format!("iBindle — восстановлено {stamp}"));
+        let dest = parent.join(tr!("iBindle — восстановлено {}", stamp));
         let what = if items.is_empty() {
-            "весь снапшот".to_string()
+            t("весь снапшот").to_string()
         } else {
-            format!("{} элем.", items.len())
+            tr!("{} элем.", items.len())
         };
         let shared = self.ivars().shared.clone();
         if let Some(ui) = self.ivars().main.borrow().as_ref() {
@@ -1661,12 +2021,12 @@ impl Delegate {
         self.spawn(Activity::Restore, Some(job), move |rep, _cancel| {
             rep.progress(&ibindle_core::Progress::new(
                 ibindle_core::Phase::Restoring,
-                "Восстановление…",
+                t("Восстановление…"),
             ));
             spec.restore_items(&password, &snap_id, &items, &dest, Some(rep.clone()))?;
             rep.line(&format!("Restored {what} to {}", dest.display()));
             shared.status.lock().unwrap().reveal = Some(dest.clone());
-            Ok(format!("Восстановлено ({what}) в {}", dest.display()))
+            Ok(tr!("Восстановлено ({}) в {}", what, dest.display()))
         });
         Ok(())
     }
@@ -1687,6 +2047,7 @@ impl Delegate {
                 return;
             }
             s.running = Some((activity, job.clone()));
+            s.started = Some(std::time::Instant::now());
             s.progress = None;
             s.stop_requests = 0;
         }
@@ -1702,13 +2063,17 @@ impl Delegate {
             // Keep the Mac awake while the job runs (the display may still sleep,
             // the screen may be locked). Released when the job ends.
             let info = NSProcessInfo::processInfo();
-            let activity_token = info.beginActivityWithOptions_reason(
-                NSActivityOptions::UserInitiated,
-                &NSString::from_str("iBindle: идёт бэкап"),
-            );
+            let activity_token = crate::prefs::keep_awake().then(|| {
+                info.beginActivityWithOptions_reason(
+                    NSActivityOptions::UserInitiated,
+                    &NSString::from_str(t("iBindle: идёт бэкап")),
+                )
+            });
             let result = work(rep.clone(), &shared.cancel);
-            // SAFETY: the token is the one returned by beginActivity above.
-            unsafe { info.endActivity(&activity_token) };
+            if let Some(token) = activity_token {
+                // SAFETY: the token is the one returned by beginActivity above.
+                unsafe { info.endActivity(&token) };
+            }
             let ok = result.is_ok();
             let summary = match result {
                 Ok(s) => s,
@@ -1717,11 +2082,11 @@ impl Delegate {
                         .is_some() =>
                 {
                     rep.line(&format!("{e:#}"));
-                    "уже выполняется в другом месте (например, в Терминале)".to_string()
+                    t("уже выполняется в другом месте (например, в Терминале)").to_string()
                 }
                 Err(e) => {
                     rep.line(&format!("error: {e:#}"));
-                    let mut m = format!("ошибка: {e}");
+                    let mut m = tr!("ошибка: {}", e);
                     if m.chars().count() > 90 {
                         m = m.chars().take(90).collect::<String>() + "…";
                     }
@@ -1733,9 +2098,11 @@ impl Delegate {
                 && let Some(id) = &job
             {
                 History::record(id, ok, &summary);
+                crate::prefs::job_finished(&name, ok, &summary);
             }
             let mut s = shared.status.lock().unwrap();
             s.running = None;
+            s.started = None;
             s.progress = None;
             s.stop_requests = 0;
         });
@@ -1787,39 +2154,39 @@ fn install_main_menu(mtm: MainThreadMarker, delegate: &AnyObject) {
         "iBindle",
         &[
             (
-                "О программе iBindle",
+                t("О программе iBindle"),
                 sel!(orderFrontStandardAboutPanel:),
                 "",
                 false,
             ),
             sep,
-            ("Настройки…", sel!(openSettings:), ",", true),
+            (t("Настройки…"), sel!(openSettings:), ",", true),
             sep,
-            ("Скрыть iBindle", sel!(hide:), "h", false),
+            (t("Скрыть iBindle"), sel!(hide:), "h", false),
             sep,
-            ("Выйти из iBindle", sel!(quit:), "q", true),
+            (t("Выйти из iBindle"), sel!(quit:), "q", true),
         ],
         delegate,
     ));
     main.addItem(&submenu(
         mtm,
-        "Правка",
+        t("Правка"),
         &[
-            ("Отменить", sel!(undo:), "z", false),
+            (t("Отменить"), sel!(undo:), "z", false),
             sep,
-            ("Вырезать", sel!(cut:), "x", false),
-            ("Копировать", sel!(copy:), "c", false),
-            ("Вставить", sel!(paste:), "v", false),
-            ("Выбрать все", sel!(selectAll:), "a", false),
+            (t("Вырезать"), sel!(cut:), "x", false),
+            (t("Копировать"), sel!(copy:), "c", false),
+            (t("Вставить"), sel!(paste:), "v", false),
+            (t("Выбрать все"), sel!(selectAll:), "a", false),
         ],
         delegate,
     ));
     let window = submenu(
         mtm,
-        "Окно",
+        t("Окно"),
         &[
-            ("Закрыть окно", sel!(performClose:), "w", false),
-            ("Свернуть", sel!(performMiniaturize:), "m", false),
+            (t("Закрыть окно"), sel!(performClose:), "w", false),
+            (t("Свернуть"), sel!(performMiniaturize:), "m", false),
         ],
         delegate,
     );
@@ -1843,6 +2210,73 @@ fn open_path(p: &Path) {
     NSWorkspace::sharedWorkspace().openURL(&url);
 }
 
+/// The result of a mirror run, about the whole copy (not only this run):
+/// "зеркало актуально: 2 042 файла · за этот запуск скопировано 24, …" or
+/// "в зеркале 1 050 из 2 042 файлов · осталось 992 файла, 30 GB · …".
+fn mirror_summary(o: &ibindle_core::mirror::MirrorOutcome) -> String {
+    use crate::i18n::n_files;
+    let skipped = if o.problems.is_empty() {
+        String::new()
+    } else {
+        tr!(", пропущено {}", o.problems.len())
+    };
+    if o.not_copied == 0 {
+        return tr!(
+            "зеркало актуально: {} · за этот запуск скопировано {}, в архив {}, удалено {}{}",
+            n_files(o.source_files),
+            o.copied,
+            o.archived,
+            o.deleted,
+            skipped
+        );
+    }
+    tr!(
+        "в зеркале {} из {} · осталось {}, {} · за этот запуск скопировано {}{}{}",
+        o.source_files.saturating_sub(o.not_copied),
+        n_files(o.source_files),
+        n_files(o.not_copied),
+        ibindle_core::util::human(o.not_copied_bytes),
+        o.copied,
+        skipped,
+        if o.stopped {
+            t(" (остановлено)")
+        } else {
+            ""
+        }
+    )
+}
+
+/// "Расписание: каждый день в 03:00 · следующий запуск завтра в 03:00".
+fn schedule_text(job: &JobCfg) -> String {
+    let what = job.schedule.text();
+    let tz = ibindle_core::jiff::tz::TimeZone::system();
+    let last = History::load().jobs.get(&job.id).map(|r| r.finished_unix);
+    match job.schedule.next_run(job.schedule_since, last, &tz) {
+        Some(at) if job.configured() => tr!(
+            "Расписание: {} · следующий запуск {}",
+            what,
+            crate::schedule::when_future(at, &tz)
+        ),
+        _ => tr!("Расписание: {}", what),
+    }
+}
+
+/// Opens the app again once this process has exited (for a restart).
+fn relaunch() {
+    let bundle = objc2_foundation::NSBundle::mainBundle()
+        .bundlePath()
+        .to_string();
+    let pid = std::process::id().to_string();
+    let _ = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            "while kill -0 \"$0\" 2>/dev/null; do sleep 0.2; done; /usr/bin/open \"$1\"",
+            &pid,
+            &bundle,
+        ])
+        .spawn();
+}
+
 pub fn run() {
     let mtm = MainThreadMarker::new().expect("must start on the main thread");
     let app = NSApplication::sharedApplication(mtm);
@@ -1859,10 +2293,12 @@ pub fn run() {
             if e.downcast_ref::<ibindle_core::util::AlreadyRunning>()
                 .is_some()
             {
-                a.setMessageText(ns_string!("iBindle уже запущен"));
-                a.setInformativeText(ns_string!("Его значок ☁︎ находится в строке меню."));
+                a.setMessageText(&NSString::from_str(t("iBindle уже запущен")));
+                a.setInformativeText(&NSString::from_str(t(
+                    "Его значок ☁︎ находится в строке меню.",
+                )));
             } else {
-                a.setMessageText(ns_string!("Не удалось запустить iBindle"));
+                a.setMessageText(&NSString::from_str(t("Не удалось запустить iBindle")));
                 a.setInformativeText(&NSString::from_str(&format!("{e:#}")));
             }
             a.runModal();
@@ -1895,6 +2331,9 @@ fn set_icon(item: &NSMenuItem, symbol: &str) {
     }
 }
 
+/// Subfolder created for the mirror when the chosen folder already has other files.
+const MIRROR_SUBFOLDER: &str = "iBindle Mirror";
+
 /// Subfolder created for the backup when the chosen folder already has other files.
 const BACKUP_SUBFOLDER: &str = "iBindle Backup";
 
@@ -1915,27 +2354,14 @@ fn reveal(p: &Path) {
         .activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[url]));
 }
 
-/// A text stand-in for the status SF Symbols, for table cells.
-fn symbol_char(symbol: &str) -> &'static str {
-    match symbol {
-        "checkmark.circle" => "✓",
-        "exclamationmark.triangle" => "⚠︎",
-        "arrow.triangle.2.circlepath" => "⟳",
-        "hourglass" => "⏳",
-        "gearshape" => "⚙︎",
-        "clock" => "◷",
-        _ => "•",
-    }
-}
-
 /// Where a job's data goes, for people.
 fn dest_text(job: &JobCfg) -> String {
     match job.kind {
         JobKind::Snapshots => job
             .repo
             .as_ref()
-            .map_or("не настроено".into(), |r| r.display()),
-        JobKind::Mirror => job.mirror.as_deref().map_or("не настроено".into(), |p| {
+            .map_or(t("не настроено").into(), |r| r.display()),
+        JobKind::Mirror => job.mirror.as_deref().map_or(t("не настроено").into(), |p| {
             p.display().to_string()
         }),
     }
@@ -1944,20 +2370,26 @@ fn dest_text(job: &JobCfg) -> String {
 /// One line about a finished backup, for the menu and the job list.
 fn backup_summary(o: &ibindle_core::BackupOutcome) -> String {
     if o.complete {
-        "завершён".to_string()
+        t("завершён").to_string()
     } else if o.failed > 0 {
-        let mut s = format!(
+        let mut s = tr!(
             "почти готово: не скачалось из iCloud файлов: {}, повторим при следующем запуске",
             o.failed
         );
         if o.remaining_files > 0 {
-            s.push_str(&format!("; ещё осталось {}", o.remaining_files));
+            s.push_str(&tr!(
+                "; ещё осталось {}",
+                crate::i18n::n_files(o.remaining_files)
+            ));
         }
         s
     } else if o.remaining_files > 0 {
-        format!("сохранён частично, осталось {} файлов", o.remaining_files)
+        tr!(
+            "сохранён частично, осталось {}",
+            crate::i18n::n_files(o.remaining_files)
+        )
     } else {
-        "сохранён частично (остановлено)".to_string()
+        t("сохранён частично (остановлено)").to_string()
     }
 }
 
@@ -1965,4 +2397,19 @@ fn backup_summary(o: &ibindle_core::BackupOutcome) -> String {
 fn is_wrong_password(e: &anyhow::Error) -> bool {
     let text = format!("{e:#}").to_lowercase();
     text.contains("credentials") || text.contains("password")
+}
+
+/// One line describing a snapshot, in the interface language.
+fn snapshot_label(s: &ibindle_core::repo::SnapshotFile) -> String {
+    let kind = if is_complete(s) {
+        t("полный")
+    } else {
+        t("частичный")
+    };
+    format!(
+        "{} · {kind} · {} · {}",
+        s.time.strftime(crate::i18n::date_time_format()),
+        crate::i18n::n_files(snapshot_files(s)),
+        &s.id.to_string()[..8]
+    )
 }
