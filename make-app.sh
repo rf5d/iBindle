@@ -4,15 +4,19 @@
 #   sh make-app.sh              build for this Mac, ad-hoc signature (local use)
 #   SIGN_IDENTITY="iBindle Dev" sh make-app.sh
 #                               sign with a fixed (e.g. self-signed) certificate
+#   FAST=1 sh make-app.sh       build much faster, for trying a change out (the
+#                               app is bigger; not for distribution)
 #   BIN=path SKIP_BUILD=1 ...   package an already built app binary
 #                               (release.sh uses this for universal builds)
 set -e
 cd "$(dirname "$0")"
 
+PROFILE=release
+[ -n "$FAST" ] && PROFILE=fast
 if [ -z "$SKIP_BUILD" ]; then
-  cargo build --release -p ibindle-cli -p ibindle-app
+  cargo build --locked --profile "$PROFILE" -p ibindle-cli -p ibindle-app
 fi
-BIN=${BIN:-target/release/ibindle-app}
+BIN=${BIN:-target/$PROFILE/ibindle-app}
 
 APP="target/iBindle.app"
 rm -rf "$APP"
@@ -54,4 +58,6 @@ if [ "$IDENTITY" != "-" ] && ! security find-identity -p codesigning | grep -qF 
 fi
 codesign --force --sign "$IDENTITY" "$APP"
 echo "Built: $APP"
-echo "CLI:   target/release/ibindle"
+if [ -z "$SKIP_BUILD" ]; then
+  echo "CLI:   target/$PROFILE/ibindle"
+fi

@@ -48,8 +48,8 @@ sh release.sh
 Потом поднять версию в `Cargo.toml` (`[workspace.package] version`) и отправить тег:
 
 ```sh
-git tag v0.3.0
-git push origin v0.3.0
+git tag v0.5.0
+git push origin v0.5.0
 ```
 
 Workflow `release.yml` соберёт, подпишет, нотаризует и создаст черновик релиза с файлами.

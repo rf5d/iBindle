@@ -54,15 +54,19 @@ pub trait Cloud: Send + Sync {
     }
 
     /// Evict with retries: right after a download macOS sometimes reports
-    /// "The file couldn't be locked" for a few seconds.
-    fn evict_with_retry(&self, path: &Path) -> Result<()> {
+    /// "The file couldn't be locked" for a few seconds. When `hurry` says so
+    /// (the user pressed Stop), it does not wait for another attempt.
+    fn evict_with_retry(&self, path: &Path, hurry: &dyn Fn() -> bool) -> Result<()> {
         let mut attempt = 0u32;
         loop {
             match self.evict(path) {
                 Ok(()) => return Ok(()),
-                Err(_) if attempt < 5 => {
+                Err(_) if attempt < 5 && !hurry() => {
                     attempt += 1;
-                    thread::sleep(Duration::from_secs(1 << attempt));
+                    let until = Instant::now() + Duration::from_secs(1 << attempt);
+                    while Instant::now() < until && !hurry() {
+                        thread::sleep(Duration::from_millis(100));
+                    }
                 }
                 Err(e) => {
                     return Err(e.context(format!("evict failed after {} attempts", attempt + 1)));
@@ -200,11 +204,13 @@ impl Cloud for FakeCloud {
         {
             thread::sleep(Duration::from_millis(ms));
         }
+        // In one step, like the real thing: a crash must not leave an empty file.
         let meta = fs::metadata(path)?;
-        let f = File::options().write(true).open(path)?;
-        f.set_len(0)?;
+        let tmp = path.with_extension("fakecloud-evict");
+        let f = File::create(&tmp)?;
         f.set_len(meta.len())?;
         f.set_modified(meta.modified()?)?;
+        fs::rename(&tmp, path)?;
         Ok(())
     }
 }
@@ -268,6 +274,11 @@ mod mac {
 
         fn poll(&self, path: &Path) -> Poll {
             let r = autoreleasepool(|_| -> Result<bool> {
+                // One lstat tells whether the data has arrived; Foundation is
+                // only asked (for an error) while it has not.
+                if !self.is_dataless_path(path)? {
+                    return Ok(true);
+                }
                 let url = url_for(path)?;
                 // SAFETY: reading immutable Foundation constants.
                 let err_key = unsafe { objc2_foundation::NSURLUbiquitousItemDownloadingErrorKey };
@@ -277,7 +288,7 @@ mod mac {
                         Err(_) => bail!("unknown iCloud download error"),
                     }
                 }
-                Ok(!self.is_dataless_path(path)?)
+                Ok(false)
             });
             match r {
                 Ok(true) => Poll::Done,

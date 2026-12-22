@@ -1,9 +1,10 @@
 [workspace]
 resolver = "3"
 members = ["crates/core", "crates/cli", "crates/app"]
+exclude = ["vendor"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
@@ -15,11 +16,53 @@ rustic_backend = { version = "0.8", default-features = false, features = ["opend
 anyhow = "1"
 log = "0.4"
 libc = "0.2"
+icu_normalizer = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-app-kit = "0.3"
 
+[patch.crates-io]
+rustic_backend = { path = "vendor/rustic_backend" }
+
+# Small first: iCloud and the disk set the pace, not the CPU. Only what works on
+# every byte (below) is optimized for speed. Building takes a few minutes.
 [profile.release]
-debug = 1
+opt-level = "s"
+strip = "symbols"
+lto = "fat"
+codegen-units = 1
+
+[profile.release.package.rustic_core]
+opt-level = 3
+[profile.release.package.rustic_cdc]
+opt-level = 3
+[profile.release.package.aes256ctr_poly1305aes]
+opt-level = 3
+[profile.release.package.poly1305]
+opt-level = 3
+[profile.release.package.scrypt]
+opt-level = 3
+[profile.release.package.salsa20]
+opt-level = 3
+[profile.release.package.zstd-safe]
+opt-level = 3
+[profile.release.package.zstd-sys]
+opt-level = 3
+[profile.release.package.aes]
+opt-level = 3
+[profile.release.package.sha2]
+opt-level = 3
+
+# For trying a change out: `FAST=1 sh make-app.sh`.
+[profile.fast]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+incremental = true
+
+# The crypto and compression of dependencies are unusably slow unoptimized.
+[profile.dev.package."*"]
+opt-level = 2
+debug = false

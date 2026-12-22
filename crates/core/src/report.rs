@@ -112,40 +112,6 @@ impl Reporter for StdoutReporter {
     }
 }
 
-/// Calls `tick` every second until dropped; lets a long wait report progress.
-pub struct Heartbeat {
-    stop: Arc<std::sync::atomic::AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Heartbeat {
-    pub fn start(tick: impl Fn() + Send + 'static) -> Self {
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let s = stop.clone();
-        let handle = std::thread::spawn(move || {
-            while !s.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_secs(1));
-                if !s.load(Ordering::Relaxed) {
-                    tick();
-                }
-            }
-        });
-        Self {
-            stop,
-            handle: Some(handle),
-        }
-    }
-}
-
-impl Drop for Heartbeat {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-    }
-}
-
 /// Cooperative cancellation: first request = finish the current step cleanly,
 /// second = abort as soon as possible.
 #[derive(Clone, Default)]
@@ -171,7 +137,8 @@ impl Cancel {
 #[derive(Clone)]
 pub struct RusticBars {
     pub reporter: Arc<dyn Reporter>,
-    pub phase: Phase,
+    /// None: report only errors, no progress (the backup counts its own).
+    pub phase: Option<Phase>,
 }
 
 impl std::fmt::Debug for RusticBars {
@@ -189,6 +156,7 @@ impl rustic_core::ProgressBars for RusticBars {
             len: std::sync::atomic::AtomicU64::new(0),
             pos: std::sync::atomic::AtomicU64::new(0),
             started: std::time::Instant::now(),
+            shown_ms: std::sync::atomic::AtomicU64::new(0),
         })
     }
 }
@@ -200,6 +168,8 @@ struct RusticBar {
     len: std::sync::atomic::AtomicU64,
     pos: std::sync::atomic::AtomicU64,
     started: std::time::Instant,
+    /// When progress was last passed on (ms since `started`).
+    shown_ms: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for RusticBar {
@@ -210,7 +180,8 @@ impl std::fmt::Debug for RusticBar {
 
 impl RusticBar {
     fn emit(&self) {
-        let mut p = Progress::new(self.bars.phase, self.title.lock().unwrap().clone());
+        let Some(phase) = self.bars.phase else { return };
+        let mut p = Progress::new(phase, self.title.lock().unwrap().clone());
         if self.bytes {
             let (pos, len) = (
                 self.pos.load(Ordering::Relaxed),
@@ -242,8 +213,22 @@ impl rustic_core::RusticProgress for RusticBar {
         self.emit();
     }
     fn inc(&self, inc: u64) {
-        self.pos.fetch_add(inc, Ordering::Relaxed);
-        self.emit();
+        let pos = self.pos.fetch_add(inc, Ordering::Relaxed) + inc;
+        // Called for every chunk from several threads: ten updates a second
+        // (and the last one) are enough.
+        let now = self.started.elapsed().as_millis() as u64;
+        let shown = self.shown_ms.load(Ordering::Relaxed);
+        if pos >= self.len.load(Ordering::Relaxed) || now >= shown + 100 {
+            self.shown_ms.store(now, Ordering::Relaxed);
+            self.emit();
+        }
     }
     fn finish(&self) {}
+    fn error(&self, item: Option<&str>, _during: &str, message: &str) {
+        let first = message.lines().next().unwrap_or(message);
+        self.bars.reporter.line(&match item {
+            Some(item) => format!("  could not read {item}: {first}"),
+            None => format!("  could not read: {first}"),
+        });
+    }
 }

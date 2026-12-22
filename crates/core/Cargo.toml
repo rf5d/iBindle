@@ -12,6 +12,7 @@ rustic_backend.workspace = true
 anyhow.workspace = true
 log.workspace = true
 libc.workspace = true
+icu_normalizer.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

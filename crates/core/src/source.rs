@@ -7,6 +7,7 @@
 //!   never opens the file, so nothing is downloaded;
 //! * cloud-only and not backed up yet -> leave it out of this snapshot (it
 //!   will be picked up by a later batch);
+//! * Finder's `.DS_Store` files and iCloud Drive's own trash -> left out;
 //! * everything else -> pass through unchanged.
 //!
 //! As a safety net, opening a file that is (still or again) cloud-only
@@ -14,8 +15,8 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rustic_core::jiff::Timestamp;
@@ -33,27 +34,31 @@ type InnerIter = <LocalSource as ReadSource>::Iter;
 
 pub struct CloudAwareSource {
     pub inner: LocalSource,
+    pub root: PathBuf,
     pub cloud: Arc<dyn Cloud>,
     pub done: Arc<DoneMap>,
     pub left_out: Arc<AtomicU64>,
-    pub safety_downloads: Arc<AtomicU64>,
+    /// Files downloaded by the safety net (to be evicted afterwards).
+    pub safety_downloads: Arc<Mutex<Vec<PathBuf>>>,
     pub timeout: Duration,
 }
 
 pub struct CloudAwareIter {
     inner: InnerIter,
+    root: PathBuf,
     cloud: Arc<dyn Cloud>,
     done: Arc<DoneMap>,
     left_out: Arc<AtomicU64>,
-    safety_downloads: Arc<AtomicU64>,
+    safety_downloads: Arc<Mutex<Vec<PathBuf>>>,
     timeout: Duration,
 }
 
 pub struct GuardedOpen {
     inner: InnerOpen,
     path: PathBuf,
+    size: u64,
     cloud: Arc<dyn Cloud>,
-    safety_downloads: Arc<AtomicU64>,
+    safety_downloads: Arc<Mutex<Vec<PathBuf>>>,
     timeout: Duration,
 }
 
@@ -67,9 +72,15 @@ impl ReadSourceOpen for GuardedOpen {
                 "{} is cloud-only at read time; downloading it first",
                 self.path.display()
             );
-            self.safety_downloads.fetch_add(1, Ordering::Relaxed);
+            self.safety_downloads
+                .lock()
+                .unwrap()
+                .push(self.path.clone());
             self.cloud
-                .materialize_blocking(&self.path, self.timeout)
+                .materialize_blocking(
+                    &self.path,
+                    crate::fetch::download_limit(self.timeout, self.size),
+                )
                 .map_err(|e| {
                     RusticError::new(
                         ErrorKind::Backend,
@@ -92,6 +103,9 @@ impl Iterator for CloudAwareIter {
                 Ok(e) => e,
                 Err(e) => return Some(Err(e)),
             };
+            if crate::util::is_junk(&self.root, &entry.path) {
+                continue;
+            }
             if entry.node.is_file() && self.cloud.is_dataless_path(&entry.path).unwrap_or(false) {
                 let key = (entry.node.meta.size, entry.node.meta.mtime);
                 if self.done.get(&entry.path) != Some(&key) {
@@ -104,6 +118,7 @@ impl Iterator for CloudAwareIter {
             let open = open.map(|inner| GuardedOpen {
                 inner,
                 path: path.clone(),
+                size: node.meta.size,
                 cloud: self.cloud.clone(),
                 safety_downloads: self.safety_downloads.clone(),
                 timeout: self.timeout,
@@ -125,6 +140,7 @@ impl ReadSource for CloudAwareSource {
     fn entries(&self) -> Self::Iter {
         CloudAwareIter {
             inner: self.inner.entries(),
+            root: self.root.clone(),
             cloud: self.cloud.clone(),
             done: self.done.clone(),
             left_out: self.left_out.clone(),

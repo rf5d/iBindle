@@ -2,7 +2,9 @@
 //! Resumable, batch-wise backup of a folder that contains cloud-only files.
 //!
 //! Every batch:
-//!   1. read the latest snapshot of this folder -> what is already safe;
+//!   1. know what is already safe: read the latest snapshot of this folder and
+//!      compare it with the folder (at the start, before the last batch and
+//!      every `REFRESH`; in between, the list from last time is used up);
 //!   2. pick the next cloud-only files that are not (smallest first);
 //!   3. download them (a queue of parallel downloads);
 //!   4. write a new snapshot = previous snapshot + this batch + all local files.
@@ -18,10 +20,9 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -34,9 +35,11 @@ use rustic_core::{
 use crate::cloud::Cloud;
 use crate::fetch::{DlEvent, Eta, Evictor, download_each};
 use crate::repo::RepoSpec;
+use crate::repo::Retention;
 use crate::report::{Cancel, Phase, Progress, Reporter};
 use crate::source::{CloudAwareSource, DoneMap};
-use crate::util::{free_space, human, human_duration};
+use crate::util::{human, human_duration, is_junk, same_host};
+use crate::{journal, util};
 
 pub const TAG: &str = "ibindle";
 /// Tag of snapshots made before the project was renamed (was "iCloud Backpack").
@@ -60,7 +63,13 @@ pub struct BackupConfig {
     pub journal: PathBuf,
     /// Stop after this many batches (for testing interruptions).
     pub max_batches: Option<usize>,
+    /// Which old snapshots to keep after a finished backup. None: all.
+    pub retention: Option<Retention>,
 }
+
+/// How long the list of pending files is used before the folder and the last
+/// snapshot are read again (both take seconds for big folders).
+const REFRESH: Duration = Duration::from_secs(600);
 
 impl BackupConfig {
     pub fn new(root: PathBuf, journal: PathBuf) -> Self {
@@ -73,6 +82,7 @@ impl BackupConfig {
             timeout: Duration::from_secs(900),
             journal,
             max_batches: None,
+            retention: None,
         }
     }
 }
@@ -85,22 +95,29 @@ pub struct BackupOutcome {
     pub failed: usize,
     pub evict_failures: u64,
     pub remaining_files: u64,
+    /// Files and folders the last snapshot could not read (no permission,
+    /// changed while being read, …).
+    pub unreadable: u64,
+    /// Old snapshots removed by the retention rules.
+    pub forgotten: usize,
 }
 
-/// The newest snapshot made by us for exactly this folder on this host.
+/// The newest snapshot made by us for exactly this folder: on this Mac if
+/// there is one, otherwise from any (the Mac may have been renamed; without a
+/// parent snapshot everything would be downloaded from iCloud again).
 pub fn latest_snapshot<S: rustic_core::Open>(
     repo: &Repository<S>,
     root: &Path,
 ) -> Result<Option<SnapshotFile>> {
-    let host = crate::util::hostname();
+    let host = util::hostname();
     let root_s = root.to_string_lossy().to_string();
-    let mut snaps: Vec<SnapshotFile> = repo
+    Ok(repo
         .get_all_snapshots()?
         .into_iter()
-        .filter(|s| is_ours(&s.tags) && s.hostname == host && s.paths.contains(&root_s))
-        .collect();
-    snaps.sort_by(|a, b| a.time.cmp(&b.time));
-    Ok(snaps.pop())
+        .filter(|s| is_ours(&s.tags) && s.paths.contains(&root_s))
+        .max_by(|a, b| {
+            (same_host(&a.hostname, &host), &a.time).cmp(&(same_host(&b.hostname, &host), &b.time))
+        }))
 }
 
 /// Every file in `snap`, keyed by its absolute path.
@@ -121,6 +138,12 @@ struct Pending {
     bytes: u64,
     local_files: u64,
     done_cloud_files: u64,
+    /// Folders that could not be listed.
+    unreadable: Vec<String>,
+}
+
+fn mtime_of(meta: &fs::Metadata) -> Option<rustic_core::jiff::Timestamp> {
+    rustic_core::jiff::Timestamp::try_from(meta.modified().ok()?).ok()
 }
 
 /// Cloud-only files not yet in the done-map, smallest first.
@@ -135,19 +158,24 @@ fn find_pending(
         bytes: 0,
         local_files: 0,
         done_cloud_files: 0,
+        unreadable: vec![],
     };
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let rd = match fs::read_dir(&dir) {
             Ok(rd) => rd,
             Err(e) => {
-                log::warn!("cannot list {}: {e}", dir.display());
+                p.unreadable.push(format!("{}: {e}", dir.display()));
                 continue;
             }
         };
         for entry in rd.flatten() {
             let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
+            if is_junk(root, &path) {
+                continue;
+            }
+            // Does not follow symbolic links and never downloads anything.
+            let Ok(meta) = entry.metadata() else {
                 continue;
             };
             if meta.is_dir() {
@@ -157,11 +185,7 @@ fn find_pending(
                     p.local_files += 1;
                     continue;
                 }
-                let mtime = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| rustic_core::jiff::Timestamp::try_from(t).ok());
-                if done.get(&path) == Some(&(meta.len(), mtime)) {
+                if done.get(&path) == Some(&(meta.len(), mtime_of(&meta))) {
                     p.done_cloud_files += 1;
                 } else if !failed.contains(&path) {
                     p.bytes += meta.len();
@@ -175,29 +199,18 @@ fn find_pending(
     Ok(p)
 }
 
-pub(crate) fn read_journal(path: &Path) -> Vec<PathBuf> {
-    fs::read_to_string(path)
-        .map(|s| {
-            s.lines()
-                .filter(|l| !l.is_empty())
-                .map(PathBuf::from)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-pub(crate) fn write_journal(path: &Path, files: &[PathBuf]) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
+/// The next batch: the first (smallest) pending files up to the limits, but
+/// at least one. Returns how many files and their size.
+fn choose_batch(files: &[(PathBuf, u64)], cfg: &BackupConfig) -> (usize, u64) {
+    let (mut n, mut bytes) = (0, 0);
+    for (_, size) in files {
+        if n > 0 && (bytes + size > cfg.batch_bytes || n >= cfg.batch_files) {
+            break;
+        }
+        n += 1;
+        bytes += size;
     }
-    let tmp = path.with_extension("tmp");
-    let mut f = fs::File::create(&tmp)?;
-    for p in files {
-        writeln!(f, "{}", p.display())?;
-    }
-    f.sync_all()?;
-    fs::rename(tmp, path)?;
-    Ok(())
+    (n, bytes)
 }
 
 /// Runs (or continues) a backup of `cfg.root` into the repository. Safe to
@@ -211,7 +224,8 @@ pub fn run_backup(
     cancel: &Cancel,
 ) -> Result<BackupOutcome> {
     let rep = reporter.as_ref();
-    let _lock = crate::util::ProcessLock::try_acquire(
+    let _ssh = crate::ssh::InUse::new();
+    let _lock = util::ProcessLock::try_acquire(
         &cfg.journal.with_extension("lock"),
         "A backup of this folder to this destination",
     )?;
@@ -223,13 +237,15 @@ pub fn run_backup(
     let mut failed: HashSet<PathBuf> = HashSet::new();
     let mut out = BackupOutcome::default();
     let mut eta = Eta::default();
-    let evictor = Evictor::new(cloud.clone(), cfg.parallel, reporter.clone());
+    let evictor = Evictor::new(cloud.clone(), cfg.parallel, reporter.clone(), cancel);
+    // Downloads given up on; macOS may still finish them (see `download_each`).
+    let mut abandoned: Vec<PathBuf> = vec![];
     let mut start_totals: Option<(u64, u64)> = None;
     let mut done_files = 0u64;
     let mut done_bytes = 0u64;
 
     // Files downloaded by an earlier run that crashed before evicting them.
-    let mut leftovers = read_journal(&cfg.journal);
+    let mut leftovers = journal::read(&cfg.journal);
     if !leftovers.is_empty() {
         rep.line(&format!(
             "Journal: {} files from an interrupted run will be evicted after the next snapshot.",
@@ -238,19 +254,35 @@ pub fn run_backup(
     }
 
     let result: Result<()> = (|| {
+        // Opening derives the key from the password (slow on purpose, and it
+        // takes a lot of memory), so the repository is opened only once; each
+        // batch re-reads just the index, which the previous one extended.
+        let mut opened = spec.open_reporting(password, Some(reporter.clone()), None)?;
+        let mut parent = latest_snapshot(&opened, &root)?;
+        let mut state: Option<(Arc<DoneMap>, Pending, Instant)> = None;
         loop {
             let prep_t = Instant::now();
             rep.progress(&Progress::new(
                 Phase::Scanning,
                 "Checking what is already backed up",
             ));
-            let repo = spec.open_for_backup(password)?;
-            let parent = latest_snapshot(&repo, &root)?;
-            let done = match &parent {
-                Some(s) => done_map(&repo, s)?,
-                None => DoneMap::new(),
+            let repo = opened.to_indexed_ids()?;
+            // The last batch always starts from a fresh look: files added or
+            // changed meanwhile must not be missing from a "complete" snapshot.
+            let reuse = state.take().filter(|(_, p, at)| {
+                at.elapsed() < REFRESH && choose_batch(&p.files, cfg).0 < p.files.len()
+            });
+            let (mut done, mut pending, scanned) = match reuse {
+                Some(s) => s,
+                None => {
+                    let done = match &parent {
+                        Some(s) => done_map(&repo, s)?,
+                        None => DoneMap::new(),
+                    };
+                    let p = find_pending(cloud.as_ref(), &root, &done, &failed)?;
+                    (Arc::new(done), p, Instant::now())
+                }
             };
-            let pending = find_pending(cloud.as_ref(), &root, &done, &failed)?;
             let prep_took = prep_t.elapsed();
             let (total_files, total_bytes) =
                 *start_totals.get_or_insert((pending.files.len() as u64, pending.bytes));
@@ -264,6 +296,9 @@ pub fn run_backup(
                     pending.files.len(),
                     human(pending.bytes)
                 ));
+                for u in &pending.unreadable {
+                    rep.line(&format!("  cannot open folder {u}"));
+                }
                 if let Some(p) = &parent {
                     let kind = if p.tags.contains(TAG_COMPLETE) {
                         TAG_COMPLETE
@@ -278,22 +313,15 @@ pub fn run_backup(
             }
 
             // Choose the batch: smallest files first.
-            let mut batch = vec![];
-            let mut batch_bytes = 0;
-            for (p, s) in &pending.files {
-                if !batch.is_empty()
-                    && (batch_bytes + s > cfg.batch_bytes || batch.len() >= cfg.batch_files)
-                {
-                    break;
-                }
-                batch.push((p.clone(), *s));
-                batch_bytes += s;
-            }
-            let last = batch.len() == pending.files.len();
+            let (n, batch_bytes) = choose_batch(&pending.files, cfg);
+            let last = n == pending.files.len();
+            let rest = pending.files.split_off(n);
+            let batch = std::mem::replace(&mut pending.files, rest);
 
             if !batch.is_empty() {
-                let free = free_space(&root)?;
-                if free < batch_bytes + cfg.min_free {
+                let need = batch_bytes + cfg.min_free;
+                let free = evictor.wait_for_space(&root, need)?;
+                if free < need && !cancel.requested() {
                     bail!(
                         "not enough free space: batch needs {}, {} free, keeping at least {}",
                         human(batch_bytes),
@@ -306,11 +334,13 @@ pub fn run_backup(
             // 1. download
             let mut fetched = vec![];
             let mut fetched_bytes = 0u64;
+            let mut bad_count = 0;
             if !batch.is_empty() {
                 let mut journal_files = leftovers.clone();
                 journal_files.extend(evictor.queued());
                 journal_files.extend(batch.iter().map(|(p, _)| p.clone()));
-                write_journal(&cfg.journal, &journal_files)?;
+                journal_files.extend(abandoned.iter().cloned());
+                journal::write(&cfg.journal, &journal_files)?;
                 let msg = format!(
                     "Batch {}: downloading {} files ({})",
                     out.batches + 1,
@@ -319,7 +349,7 @@ pub fn run_backup(
                 );
                 let t = Instant::now();
                 let mut bad = vec![];
-                download_each(
+                let given_up = download_each(
                     cloud.as_ref(),
                     &batch,
                     cfg.parallel,
@@ -343,8 +373,9 @@ pub fn run_backup(
                         let mut pr = Progress::new(Phase::Downloading, &text);
                         pr.total_files = total_files;
                         pr.total_bytes = total_bytes;
-                        pr.done_files = done_files + fetched.len() as u64;
-                        pr.done_bytes = done_bytes + fetched_bytes;
+                        // New files may have appeared since the run began.
+                        pr.done_files = (done_files + fetched.len() as u64).min(total_files);
+                        pr.done_bytes = (done_bytes + fetched_bytes).min(total_bytes);
                         pr.eta = eta
                             .with_partial(fetched.len(), fetched_bytes, t.elapsed())
                             .estimate(
@@ -355,6 +386,7 @@ pub fn run_backup(
                         rep.progress(&pr);
                     },
                 );
+                abandoned.extend(given_up);
                 let took = t.elapsed();
                 eta.observe(fetched.len(), fetched_bytes, took);
                 rep.line(&format!(
@@ -367,6 +399,7 @@ pub fn run_backup(
                         format!(", {} failed", bad.len())
                     }
                 ));
+                bad_count = bad.len();
                 for (p, e) in &bad {
                     rep.line(&format!("  failed: {}: {e}", p.display()));
                     failed.insert(p.clone());
@@ -381,19 +414,29 @@ pub fn run_backup(
             let complete = last && failed.is_empty() && !cancel.requested();
             rep.progress(&Progress::new(Phase::Snapshot, "Saving snapshot"));
             let snap_t = Instant::now();
-            let snap = make_snapshot(
+            // What the snapshot will hold for this batch: size and mtime as
+            // they are now, to recognize the files once they are evicted.
+            let saved: Vec<_> = fetched
+                .iter()
+                .filter_map(|p| {
+                    let m = fs::symlink_metadata(p).ok()?;
+                    Some((p.clone(), (m.len(), mtime_of(&m))))
+                })
+                .collect();
+            let (snap, safety) = make_snapshot(
                 &repo,
                 &root,
                 parent.as_ref(),
                 cloud.clone(),
-                done,
-                rep,
+                done.clone(),
                 complete,
                 cfg.timeout,
             )?;
             let snap_took = snap_t.elapsed();
             out.batches += 1;
             out.files_downloaded += fetched.len() as u64;
+            out.unreadable = snap.summary.as_ref().map_or(0, |m| m.error_count)
+                + pending.unreadable.len() as u64;
             done_files += fetched.len() as u64;
             done_bytes += fetched_bytes;
 
@@ -405,13 +448,25 @@ pub fn run_backup(
             }
 
             // 4. evict in the background (the files are safely in a snapshot now)
-            let fetched_count = fetched.len() as u64;
+            if !safety.is_empty() {
+                rep.line(&format!(
+                    "  note: {} files had to be downloaded during the snapshot itself",
+                    safety.len()
+                ));
+            }
+            let fetched_count = fetched.len();
             evictor.submit(std::mem::take(&mut leftovers));
             evictor.submit(fetched);
-            write_journal(&cfg.journal, &evictor.queued())?;
+            evictor.submit(safety);
+            let mut journal_files = evictor.queued();
+            journal_files.extend(abandoned.iter().cloned());
+            journal::write(&cfg.journal, &journal_files)?;
 
-            let remaining_files = (pending.files.len() as u64).saturating_sub(fetched_count);
-            let remaining_bytes = pending.bytes.saturating_sub(fetched_bytes);
+            pending.bytes = pending.files.iter().map(|(_, s)| s).sum();
+            // Not downloaded: after "Stop", part of the batch was never started.
+            let skipped = batch.len() - fetched_count - bad_count;
+            let remaining_files = (pending.files.len() + skipped) as u64;
+            let remaining_bytes = pending.bytes + batch_bytes.saturating_sub(fetched_bytes);
             out.remaining_files = remaining_files;
             let sm = snap.summary.as_ref();
             rep.line(&format!(
@@ -434,8 +489,13 @@ pub fn run_backup(
                 eta.describe(remaining_files, remaining_bytes)
             ));
 
-            if complete || batch.is_empty() {
+            // (`last` implies a fresh look at the folder: nothing else is left.)
+            if complete || (last && !cancel.requested()) {
                 out.complete = complete;
+                if complete && let Some(keep) = &cfg.retention {
+                    rep.progress(&Progress::new(Phase::Finishing, "Removing old snapshots"));
+                    out.forgotten = keep.apply(&repo, &root, rep)?;
+                }
                 break;
             }
             if cancel.requested() {
@@ -446,6 +506,10 @@ pub fn run_backup(
                 rep.line("Reached the batch limit. Run the backup again to continue.");
                 break;
             }
+            Arc::make_mut(&mut done).extend(saved);
+            state = Some((done, pending, scanned));
+            parent = Some(snap);
+            opened = repo.drop_index();
         }
         Ok(())
     })();
@@ -460,11 +524,14 @@ pub fn run_backup(
             "Waiting for {waiting} files to be evicted back to iCloud…"
         ));
     }
-    let not_evicted = evictor.finish(!cancel.requested());
+    let mut not_evicted = evictor.finish();
     out.evict_failures = not_evicted.len() as u64;
-    if result.is_ok() || !cancel.abort() {
+    if result.is_ok() {
         // Files still downloaded stay in the journal: the next run evicts them.
-        write_journal(&cfg.journal, &not_evicted)?;
+        // (After an error the journal is left as it is: it lists the batch
+        // that did not make it into a snapshot.)
+        not_evicted.extend(abandoned);
+        journal::write(&cfg.journal, &not_evicted)?;
     }
     out.failed = failed.len();
     if out.failed > 0 {
@@ -477,20 +544,20 @@ pub fn run_backup(
         "Finished in {}.",
         human_duration(started.elapsed())
     ));
-    result.map(|()| out)
+    result.map(|()| out).map_err(crate::repo::tidy)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Writes the snapshot; also returns files that had to be downloaded while it
+/// was being written (they need evicting).
 fn make_snapshot<S: IndexedIds>(
     repo: &Repository<S>,
     root: &Path,
     parent: Option<&SnapshotFile>,
     cloud: Arc<dyn Cloud>,
-    done: DoneMap,
-    reporter: &dyn Reporter,
+    done: Arc<DoneMap>,
     complete: bool,
     timeout: Duration,
-) -> Result<SnapshotFile> {
+) -> Result<(SnapshotFile, Vec<PathBuf>)> {
     let tags = format!(
         "{TAG},{}",
         if complete { TAG_COMPLETE } else { TAG_PARTIAL }
@@ -510,7 +577,7 @@ fn make_snapshot<S: IndexedIds>(
     opts.parent_opts = parent_opts;
 
     let left_out = Arc::new(AtomicU64::new(0));
-    let safety = Arc::new(AtomicU64::new(0));
+    let safety = Arc::new(Mutex::new(vec![]));
     let src = CloudAwareSource {
         inner: LocalSource::new(
             LocalSourceSaveOptions::default(),
@@ -518,22 +585,18 @@ fn make_snapshot<S: IndexedIds>(
             &LocalSourceFilterOptions::default(),
             &[root],
         )?,
+        root: root.to_path_buf(),
         cloud,
-        done: Arc::new(done),
+        done,
         left_out: left_out.clone(),
         safety_downloads: safety.clone(),
         timeout,
     };
     let snap = repo.archive(&opts, &src, snap, &[root.to_path_buf()])?;
-    let s = safety.load(Ordering::Relaxed);
-    if s > 0 {
-        reporter.line(&format!(
-            "  note: {s} files had to be downloaded during the snapshot itself"
-        ));
-    }
     log::info!(
         "{} cloud-only files left for later batches",
         left_out.load(Ordering::Relaxed)
     );
-    Ok(snap)
+    let safety = std::mem::take(&mut *safety.lock().unwrap());
+    Ok((snap, safety))
 }

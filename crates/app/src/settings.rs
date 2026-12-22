@@ -11,8 +11,8 @@ use crate::schedule::{DAILY_STEP_MIN, HOUR_CHOICES, Schedule, hhmm};
 use std::path::Path;
 
 use anyhow::{Result, bail};
-use ibindle_core::RepoSpec;
 use ibindle_core::mirror;
+use ibindle_core::{RepoSpec, Retention};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{MainThreadOnly, Message, sel};
@@ -32,6 +32,23 @@ pub enum Kind {
     S3 = 2,
     Webdav = 3,
     Rest = 4,
+}
+
+/// Choices for "keep snapshots": title, rule.
+const RETENTIONS: [(&str, Option<Retention>); 4] = [
+    ("все", None),
+    ("за месяц: по одному в день", keep(30, 0, 0, 0)),
+    ("за год: 30 дней, 8 недель, 12 месяцев", keep(30, 8, 12, 0)),
+    ("за 5 лет: 30 дней, 12 месяцев, 5 лет", keep(30, 0, 12, 5)),
+];
+
+const fn keep(daily: u16, weekly: u16, monthly: u16, yearly: u16) -> Option<Retention> {
+    Some(Retention {
+        daily,
+        weekly,
+        monthly,
+        yearly,
+    })
 }
 
 const KIND_TITLES: [&str; 5] = [
@@ -208,6 +225,7 @@ pub struct SettingsUi {
     /// "Только вручную" / "Каждый день в" / "Каждые", and the time or interval.
     schedule_kind: Retained<NSPopUpButton>,
     schedule_value: Retained<NSPopUpButton>,
+    retention: Retained<NSPopUpButton>,
     /// The job name as last put into the name field.
     loaded_name: std::cell::RefCell<String>,
 }
@@ -499,6 +517,16 @@ pub fn build(mtm: MainThreadMarker, target: &AnyObject) -> SettingsUi {
     }
     let schedule_value = popup(110.0, sel!(settingsSchedule:));
     let schedule_row = stack(mtm, false, &[&schedule_kind, &schedule_value], 8.0);
+    let retention = popup(300.0, sel!(settingsRetention:));
+    for (title, _) in RETENTIONS {
+        retention.addItemWithTitle(&NSString::from_str(crate::i18n::t(title)));
+    }
+    let retention_row = stack(
+        mtm,
+        false,
+        &[&label(mtm, t("Хранить снапшоты:")), &retention],
+        8.0,
+    );
     let schedule_note = note(
         mtm,
         t(
@@ -530,6 +558,7 @@ pub fn build(mtm: MainThreadMarker, target: &AnyObject) -> SettingsUi {
     snapshot_views.extend(row_views);
     snapshot_views.push(v(&connect_row));
     snapshot_views.push(v(&backup_note));
+    snapshot_views.push(v(&retention_row));
     let mirror_views: Vec<Retained<NSView>> = vec![
         v(&heading(mtm, t("Куда будем копировать"))),
         v(&mirror_row),
@@ -579,6 +608,7 @@ pub fn build(mtm: MainThreadMarker, target: &AnyObject) -> SettingsUi {
         saved_note,
         schedule_kind,
         schedule_value,
+        retention,
         loaded_name: Default::default(),
     }
 }
@@ -649,11 +679,24 @@ impl SettingsUi {
         }
         self.fill_source(job);
         self.fill_schedule(&job.schedule);
+        self.fill_retention(job.retention);
         if job.kind == JobKind::Snapshots {
             self.fill_backup(job);
         } else {
             self.fill_mirror(job);
         }
+    }
+
+    /// Shows the saved rule (nothing selected if it was edited by hand).
+    pub fn fill_retention(&self, r: Option<Retention>) {
+        let i = RETENTIONS.iter().position(|(_, x)| *x == r);
+        self.retention
+            .selectItemAtIndex(i.map_or(-1, |i| i as isize));
+    }
+
+    pub fn read_retention(&self) -> Option<Retention> {
+        let i = usize::try_from(self.retention.indexOfSelectedItem()).unwrap_or(0);
+        RETENTIONS.get(i).and_then(|(_, r)| *r)
     }
 
     /// Shows the saved schedule.
@@ -800,8 +843,12 @@ impl SettingsUi {
                 set_path(&self.mirror_label, Some(dest), "");
                 let policy = match mirror::load_settings(dest) {
                     Ok(Some(s)) => tr!("Удалённые в iCloud файлы: {}", policy_text(&s.deleted)),
-                    Ok(None) => t("Политика не выбрана (спросим при запуске)").into(),
-                    Err(_) => t("Папка недоступна (диск не подключён?)").into(),
+                    // The settings are kept on the disk itself: without it, "not
+                    // chosen" would be wrong.
+                    Ok(None) if dest.is_dir() => {
+                        t("Политика не выбрана (спросим при запуске)").into()
+                    }
+                    _ => t("Папка недоступна (диск не подключён?)").into(),
                 };
                 self.policy_label
                     .setStringValue(&NSString::from_str(&policy));
@@ -858,31 +905,20 @@ impl SettingsUi {
     /// The storage location described by the form (with secrets).
     pub fn read_spec(&self) -> Result<RepoSpec> {
         let kind = self.current_kind();
-        let mut spec = RepoSpec::default();
-        for (f, (_, input)) in FIELDS.iter().zip(&self.rows) {
-            if f.kind != kind {
-                continue;
-            }
-            let v = input.stringValue().to_string().trim().to_string();
-            match f.key {
-                "@path" => spec.location = v,
-                "@url" => spec.location = format!("rest:{v}"),
-                k if !v.is_empty() => {
-                    spec.options.insert(k.to_string(), v);
-                }
-                _ => {}
-            }
-        }
+        let spec = self.form_spec();
         match kind {
             Kind::Folder if spec.location.is_empty() => {
                 bail!("{}", tr!("Выберите папку для бэкапа."))
             }
-            Kind::Rest if spec.location == "rest:" => {
+            Kind::Folder if spec.local_path().is_none() => {
+                bail!(
+                    "{}",
+                    tr!("Укажите полный путь к папке: он начинается с «/».")
+                )
+            }
+            Kind::Rest if spec.location.is_empty() => {
                 bail!("{}", tr!("Укажите адрес REST-сервера."))
             }
-            Kind::Sftp => spec.location = "opendal:sftp".into(),
-            Kind::S3 => spec.location = "opendal:s3".into(),
-            Kind::Webdav => spec.location = "opendal:webdav".into(),
             _ => {}
         }
         let required: &[&str] = match kind {

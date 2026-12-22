@@ -181,6 +181,24 @@ pub fn day_format() -> &'static str {
     if is_ru() { "%d.%m" } else { "%b %-d" }
 }
 
+/// "99,9 ГБ" / "99.9 GB".
+pub fn size(bytes: u64) -> String {
+    let s = ibindle_core::util::human(bytes);
+    if is_ru() { size_ru(&s) } else { s }
+}
+
+fn size_ru(s: &str) -> String {
+    let (n, unit) = s.split_once(' ').unwrap_or((s, ""));
+    let unit = match unit {
+        "KB" => "КБ",
+        "MB" => "МБ",
+        "GB" => "ГБ",
+        "TB" => "ТБ",
+        _ => "Б",
+    };
+    format!("{} {unit}", n.replace('.', ","))
+}
+
 /// "1 файл", "3 файла", "5 файлов" / "1 file", "5 files".
 pub fn n_files(n: u64) -> String {
     if !is_ru() {
@@ -203,6 +221,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn russian_sizes() {
+        assert_eq!(super::size_ru("99.9 GB"), "99,9 ГБ");
+        assert_eq!(super::size_ru("512 B"), "512 Б");
+    }
+
+    #[test]
     fn fill_in_order_and_by_index() {
         assert_eq!(fill("a {} b {}", &[&1, &"x"]), "a 1 b x");
         assert_eq!(fill("{1} then {0}", &[&1, &2]), "2 then 1");
@@ -212,8 +236,18 @@ mod tests {
 
 #[cfg(test)]
 mod coverage {
-    /// Russian literals passed to t() / tr!() (and the const tables) in a source file.
-    fn literals(src: &str) -> Vec<String> {
+    const SOURCES: [&str; 7] = [
+        include_str!("ui.rs"),
+        include_str!("state.rs"),
+        include_str!("settings.rs"),
+        include_str!("restore.rs"),
+        include_str!("window.rs"),
+        include_str!("prefs.rs"),
+        include_str!("schedule.rs"),
+    ];
+
+    /// Russian literals in a source file, with the code right before each.
+    fn literals(src: &str) -> Vec<(String, String)> {
         let mut out = vec![];
         let b: Vec<char> = src.chars().collect();
         let mut i = 0;
@@ -246,7 +280,8 @@ mod coverage {
                     ('а'..='я').contains(&c.to_ascii_lowercase())
                         || "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯё".contains(c)
                 }) {
-                    out.push(s);
+                    let before: String = b[i.saturating_sub(120)..i].iter().collect();
+                    out.push((before.trim_end().to_string(), s));
                 }
                 i = j + 1;
                 continue;
@@ -272,16 +307,8 @@ mod coverage {
     fn every_russian_text_has_an_english_one() {
         let table: std::collections::HashMap<_, _> = crate::i18n_en::EN.iter().copied().collect();
         let mut missing = vec![];
-        for src in [
-            include_str!("ui.rs"),
-            include_str!("state.rs"),
-            include_str!("settings.rs"),
-            include_str!("restore.rs"),
-            include_str!("window.rs"),
-            include_str!("prefs.rs"),
-            include_str!("schedule.rs"),
-        ] {
-            for l in literals(src) {
+        for src in SOURCES {
+            for (_, l) in literals(src) {
                 match table.get(l.as_str()) {
                     None => missing.push(l),
                     Some(en) => assert_eq!(
@@ -294,5 +321,29 @@ mod coverage {
             }
         }
         assert!(missing.is_empty(), "no English text for: {missing:#?}");
+    }
+
+    /// A text that is not passed to t() would be shown in Russian to everyone.
+    #[test]
+    fn every_russian_text_goes_through_t() {
+        for src in SOURCES {
+            // Tables of texts are translated where they are used.
+            let mut code = src.to_string();
+            while let Some(i) = code.find("\nconst ")
+                && let Some(len) = code[i..].find(";\n")
+            {
+                code.replace_range(i..i + len + 1, "");
+            }
+            for (before, l) in literals(&code) {
+                // "t(", but not "ask_text(".
+                let through_t = before
+                    .strip_suffix("t(")
+                    .is_some_and(|b| !b.ends_with(|c: char| c.is_alphanumeric() || c == '_'));
+                assert!(
+                    through_t || before.ends_with("tr!(") || l == "Русский",
+                    "not translated: {l:?} after {before:?}"
+                );
+            }
+        }
     }
 }

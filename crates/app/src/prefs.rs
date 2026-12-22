@@ -5,6 +5,7 @@
 //! → Login Items).
 
 use crate::i18n::{Lang, saved_choice, t};
+use crate::state::Level;
 use anyhow::{Result, anyhow};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
@@ -123,11 +124,17 @@ pub fn request_notification_permission() {
 
 /// Shows a notification about a finished job, if the settings ask for it.
 /// Safe to call from any thread.
-pub fn job_finished(job_name: &str, ok: bool, summary: &str) {
-    if !notifications_available() || !(if ok { notify_done() } else { notify_errors() }) {
+pub fn job_finished(job_name: &str, level: Level, summary: &str) {
+    let wanted = match level {
+        Level::Ok => notify_done(),
+        Level::Failed => notify_errors(),
+        // The user stopped it and knows.
+        Level::Stopped => false,
+    };
+    if !wanted || !notifications_available() {
         return;
     }
-    let title = if ok {
+    let title = if level == Level::Ok {
         crate::tr!("Задание «{}» завершено", job_name)
     } else {
         crate::tr!("Ошибка в задании «{}»", job_name)

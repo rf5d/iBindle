@@ -16,6 +16,8 @@ mod schedule;
 mod settings;
 #[cfg(target_os = "macos")]
 mod state;
+#[cfg(any(target_os = "macos", test))]
+mod tree;
 #[cfg(target_os = "macos")]
 mod ui;
 #[cfg(target_os = "macos")]

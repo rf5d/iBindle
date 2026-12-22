@@ -20,7 +20,7 @@ mkdir -p "$DIST/universal"
 echo "== Building for Apple Silicon and Intel"
 rustup target add aarch64-apple-darwin x86_64-apple-darwin >/dev/null
 for T in aarch64-apple-darwin x86_64-apple-darwin; do
-  cargo build --release --target "$T" -p ibindle-cli -p ibindle-app
+  cargo build --locked --release --target "$T" -p ibindle-cli -p ibindle-app
 done
 for B in ibindle-app ibindle; do
   lipo -create -output "$DIST/universal/$B" \

@@ -3,12 +3,11 @@
 //! folders in a Finder-like tree, select what to bring back.
 
 use crate::i18n::t;
+use crate::tree::{Tree, name_of};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
 use ibindle_core::jiff::tz::TimeZone;
-use ibindle_core::repo::SnapEntry;
-use ibindle_core::util::human;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
@@ -23,69 +22,13 @@ use objc2_foundation::{
     NSString,
 };
 
-/// Snapshot contents arranged as a tree. Every item handed to the outline
-/// view is a persistent NSString (its path), so expansion state survives reloads.
 #[derive(Default)]
-pub struct Tree {
-    children: HashMap<String, Vec<String>>,
-    info: HashMap<String, (bool, u64, String)>,
-    items: HashMap<String, Retained<NSString>>,
-}
-
-impl Tree {
-    pub fn build(entries: &[SnapEntry]) -> Tree {
-        let mut t = Tree::default();
-        for e in entries {
-            let parent = e.path.rsplit_once('/').map_or("", |(p, _)| p).to_string();
-            t.children.entry(parent).or_default().push(e.path.clone());
-            let date = e.mtime.map_or(String::new(), |ts| {
-                ts.to_zoned(TimeZone::system())
-                    .strftime(crate::i18n::date_time_format())
-                    .to_string()
-            });
-            t.info.insert(
-                e.path.clone(),
-                (e.is_dir, if e.is_dir { 0 } else { e.size }, date),
-            );
-            t.items.insert(e.path.clone(), NSString::from_str(&e.path));
-        }
-        // Folder sizes = sum of their contents (deepest first).
-        let mut dirs: Vec<String> = t
-            .info
-            .iter()
-            .filter(|(_, v)| v.0)
-            .map(|(k, _)| k.clone())
-            .collect();
-        dirs.sort_by_key(|d| std::cmp::Reverse(d.matches('/').count()));
-        for d in dirs {
-            let total: u64 = t
-                .children
-                .get(&d)
-                .map(|c| c.iter().map(|p| t.info[p].1).sum())
-                .unwrap_or(0);
-            if let Some(i) = t.info.get_mut(&d) {
-                i.1 = total;
-            }
-        }
-        // Folders first, then by name, case-insensitively.
-        let info = &t.info;
-        for list in t.children.values_mut() {
-            list.sort_by_cached_key(|p| {
-                (!info[p].0, p.rsplit('/').next().unwrap_or(p).to_lowercase())
-            });
-        }
-        t
-    }
-
-    pub fn is_dir(&self, path: &str) -> bool {
-        self.info.get(path).is_some_and(|i| i.0)
-    }
-
-    pub fn total(&self) -> (usize, u64) {
-        let files = self.info.values().filter(|i| !i.0).count();
-        let bytes = self.info.values().filter(|i| !i.0).map(|i| i.1).sum();
-        (files, bytes)
-    }
+pub struct SourceIvars {
+    tree: RefCell<Tree>,
+    /// The objects handed to the outline view, by path. The view does not
+    /// retain them, and knows a folder by its object: kept across snapshots,
+    /// so open folders stay open when another snapshot is selected.
+    items: RefCell<HashMap<String, Retained<NSString>>>,
 }
 
 fn key_of(item: Option<&AnyObject>) -> String {
@@ -98,7 +41,7 @@ define_class!(
     // SAFETY: NSObject has no subclassing requirements; no Drop impl.
     #[unsafe(super = NSObject)]
     #[thread_kind = MainThreadOnly]
-    #[ivars = RefCell<Tree>]
+    #[ivars = SourceIvars]
     pub struct SnapshotSource;
 
     // SAFETY: NSObjectProtocol has no safety requirements.
@@ -108,24 +51,33 @@ define_class!(
     unsafe impl NSOutlineViewDataSource for SnapshotSource {
         #[unsafe(method(outlineView:numberOfChildrenOfItem:))]
         fn number_of_children(&self, _ov: &NSOutlineView, item: Option<&AnyObject>) -> NSInteger {
-            let tree = self.ivars().borrow();
-            tree.children.get(&key_of(item)).map_or(0, |c| c.len() as NSInteger)
+            self.ivars().tree.borrow().child_count(&key_of(item)) as NSInteger
         }
 
         #[unsafe(method_id(outlineView:child:ofItem:))]
-        fn child(&self, _ov: &NSOutlineView, index: NSInteger, item: Option<&AnyObject>) -> Retained<AnyObject> {
-            let tree = self.ivars().borrow();
-            let path = &tree.children[&key_of(item)][index as usize];
-            let s = tree.items[path].clone();
+        fn child(
+            &self,
+            _ov: &NSOutlineView,
+            index: NSInteger,
+            item: Option<&AnyObject>,
+        ) -> Retained<AnyObject> {
+            let tree = self.ivars().tree.borrow();
+            let path = usize::try_from(index)
+                .ok()
+                .and_then(|i| tree.child(&key_of(item), i))
+                .unwrap_or_default();
+            let mut items = self.ivars().items.borrow_mut();
+            let s = items
+                .entry(path.to_string())
+                .or_insert_with(|| NSString::from_str(path))
+                .clone();
             // SAFETY: every Objective-C object is an AnyObject.
             unsafe { Retained::cast_unchecked::<AnyObject>(s) }
         }
 
         #[unsafe(method(outlineView:isItemExpandable:))]
         fn expandable(&self, _ov: &NSOutlineView, item: &AnyObject) -> bool {
-            let tree = self.ivars().borrow();
-            let k = key_of(Some(item));
-            tree.is_dir(&k) && tree.children.get(&k).is_some_and(|c| !c.is_empty())
+            self.ivars().tree.borrow().child_count(&key_of(Some(item))) > 0
         }
 
         #[unsafe(method_id(outlineView:objectValueForTableColumn:byItem:))]
@@ -146,18 +98,22 @@ impl SnapshotSource {
         column: Option<&NSTableColumn>,
         item: Option<&AnyObject>,
     ) -> Option<Retained<AnyObject>> {
-        let tree = self.ivars().borrow();
+        let tree = self.ivars().tree.borrow();
         let k = key_of(item);
-        let (is_dir, size, date) = tree.info.get(&k)?;
+        let entry = tree.get(&k)?;
         let col = column
             .map(|c| c.identifier().to_string())
             .unwrap_or_default();
         let text = match col.as_str() {
-            "size" => human(*size),
-            "date" => date.clone(),
+            "size" => crate::i18n::size(entry.size),
+            "date" => entry.mtime.map_or(String::new(), |ts| {
+                ts.to_zoned(TimeZone::system())
+                    .strftime(crate::i18n::date_time_format())
+                    .to_string()
+            }),
             _ => {
-                let name = k.rsplit('/').next().unwrap_or(&k);
-                if *is_dir {
+                let name = name_of(&k);
+                if entry.is_dir {
                     format!("📁 {name}")
                 } else {
                     name.to_string()
@@ -169,7 +125,7 @@ impl SnapshotSource {
     }
 
     pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(RefCell::new(Tree::default()));
+        let this = Self::alloc(mtm).set_ivars(SourceIvars::default());
         // SAFETY: NSObject's -init has this signature.
         unsafe { msg_send![super(this), init] }
     }
@@ -211,7 +167,6 @@ fn button(
     }
 }
 
-/// Adds an SF Symbol icon in front of a button's title.
 /// Sets a button's title, keeping the gap after its icon (if it has one).
 pub(crate) fn set_button_title(b: &NSButton, title: &str) {
     let t = if b.image().is_some() {
@@ -224,6 +179,7 @@ pub(crate) fn set_button_title(b: &NSButton, title: &str) {
     }
 }
 
+/// Adds an SF Symbol icon in front of a button's title.
 pub(crate) fn add_icon(b: &NSButton, symbol: &str) {
     if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
         &NSString::from_str(symbol),
@@ -441,20 +397,30 @@ impl RestoreUi {
             self.popup.addItemWithTitle(&NSString::from_str(l));
         }
         *self.snapshot_ids.borrow_mut() = ids;
-        *self.source.ivars().borrow_mut() = Tree::default();
-        self.outline.reloadData();
+        self.show_tree(Tree::default());
         self.message_view.setHidden(true);
         self.browser.setHidden(false);
     }
 
+    fn show_tree(&self, tree: Tree) {
+        self.source.ivars().tree.replace(tree);
+        self.outline.reloadData();
+    }
+
+    /// Empties the tree while another snapshot is being read.
+    pub fn set_loading(&self) {
+        self.show_tree(Tree::default());
+        self.summary
+            .setStringValue(&NSString::from_str(t("Открываю бэкап…")));
+    }
+
     pub fn set_tree(&self, tree: Tree) {
         let (files, bytes) = tree.total();
-        *self.source.ivars().borrow_mut() = tree;
-        self.outline.reloadData();
+        self.show_tree(tree);
         self.summary.setStringValue(&NSString::from_str(&tr!(
             "В бэкапе: {}, {}",
-            crate::i18n::n_files(files as u64),
-            human(bytes)
+            crate::i18n::n_files(files),
+            crate::i18n::size(bytes)
         )));
     }
 
@@ -468,7 +434,7 @@ impl RestoreUi {
     /// Selected (path, is_dir) pairs, in display order.
     pub fn selection(&self) -> Vec<(String, bool)> {
         let set = self.outline.selectedRowIndexes();
-        let tree = self.source.ivars().borrow();
+        let tree = self.source.ivars().tree.borrow();
         let mut out = vec![];
         let mut i = set.firstIndex();
         while i < (isize::MAX as usize) {

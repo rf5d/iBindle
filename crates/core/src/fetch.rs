@@ -37,6 +37,10 @@ pub enum DlEvent<'a> {
 /// reports (on this thread) each finished or failed file, plus a periodic
 /// "still waiting". Stops starting new downloads when cancellation is
 /// requested; in-flight ones finish.
+///
+/// Returns the files whose download was started and then given up (timeout or
+/// abort). macOS may still finish them later, so the caller keeps them in its
+/// journal and the next run returns them to iCloud.
 pub fn download_each(
     cloud: &dyn Cloud,
     files: &[(PathBuf, u64)],
@@ -44,8 +48,10 @@ pub fn download_each(
     timeout: Duration,
     cancel: &Cancel,
     mut on_event: impl FnMut(DlEvent<'_>),
-) {
+) -> Vec<PathBuf> {
     let started = Instant::now();
+    let mut abandoned = vec![];
+    let mut last_tick = Instant::now();
     let mut queue = files.iter().peekable();
     let mut flying: Vec<(PathBuf, u64, Instant)> = vec![];
     loop {
@@ -70,11 +76,17 @@ pub fn download_each(
         if flying.is_empty() || cancel.abort() {
             break;
         }
-        thread::sleep(Duration::from_millis(250));
-        on_event(DlEvent::Waiting {
-            in_flight: flying.len(),
-            elapsed: started.elapsed(),
-        });
+        // Small files arrive in a fraction of a second: look more often, so
+        // the next download starts sooner. Checking costs one lstat per file.
+        let small = flying.iter().any(|(_, s, _)| *s < BIG_FILE);
+        thread::sleep(Duration::from_millis(if small { 50 } else { 250 }));
+        if last_tick.elapsed() >= Duration::from_millis(250) {
+            last_tick = Instant::now();
+            on_event(DlEvent::Waiting {
+                in_flight: flying.len(),
+                elapsed: started.elapsed(),
+            });
+        }
         let mut i = 0;
         while i < flying.len() {
             let (path, size, started) = &flying[i];
@@ -82,6 +94,7 @@ pub fn download_each(
                 Poll::Done => Some(Ok(started.elapsed())),
                 Poll::Failed(e) => Some(Err(e)),
                 Poll::Pending if started.elapsed() > download_limit(timeout, *size) => {
+                    abandoned.push(path.clone());
                     Some(Err(format!(
                         "timed out after {}s",
                         download_limit(timeout, *size).as_secs()
@@ -98,6 +111,8 @@ pub fn download_each(
             }
         }
     }
+    abandoned.extend(flying.into_iter().map(|(p, _, _)| p));
+    abandoned
 }
 
 /// Evicts files on background threads, so that slow evictions (~0.5 s per
@@ -110,6 +125,7 @@ pub struct Evictor {
     failed: Arc<Mutex<Vec<PathBuf>>>,
     cloud: Arc<dyn Cloud>,
     reporter: Arc<dyn Reporter>,
+    cancel: Cancel,
 }
 
 /// After the run, files that could not be evicted get one more try after
@@ -117,7 +133,12 @@ pub struct Evictor {
 const EVICT_RETRY_PAUSE: Duration = Duration::from_secs(20);
 
 impl Evictor {
-    pub fn new(cloud: Arc<dyn Cloud>, workers: usize, reporter: Arc<dyn Reporter>) -> Self {
+    pub fn new(
+        cloud: Arc<dyn Cloud>,
+        workers: usize,
+        reporter: Arc<dyn Reporter>,
+        cancel: &Cancel,
+    ) -> Self {
         let (tx, rx) = mpsc::channel::<PathBuf>();
         let rx = Arc::new(Mutex::new(rx));
         let queued = Arc::new(Mutex::new(HashSet::new()));
@@ -126,13 +147,18 @@ impl Evictor {
             .map(|_| {
                 let (rx, cloud, queued, failed) =
                     (rx.clone(), cloud.clone(), queued.clone(), failed.clone());
+                let cancel = cancel.clone();
                 thread::spawn(move || {
                     loop {
                         let next = rx.lock().unwrap().recv();
                         let Ok(p) = next else { break };
                         let needs = matches!(cloud.is_dataless_path(&p), Ok(false));
-                        if needs && cloud.evict_with_retry(&p).is_err() {
-                            // Retried once more in finish(); reported there.
+                        // "Stop": one attempt, no waiting. "Abort": leave the
+                        // rest to the next run (the caller journals it).
+                        if needs
+                            && (cancel.abort()
+                                || cloud.evict_with_retry(&p, &|| cancel.requested()).is_err())
+                        {
                             failed.lock().unwrap().push(p.clone());
                         }
                         queued.lock().unwrap().remove(&p);
@@ -147,6 +173,7 @@ impl Evictor {
             failed,
             cloud,
             reporter,
+            cancel: cancel.clone(),
         }
     }
 
@@ -164,19 +191,29 @@ impl Evictor {
         v
     }
 
-    /// Waits for all queued evictions, retries the failed ones once more
-    /// after a pause, and returns the files that still stay downloaded (the
-    /// caller keeps them in its journal, so the next run tries again).
-    /// Waits for the queued evictions. With `retry`, files that could not be
-    /// evicted get one more try after a pause (skipped when the user stopped
-    /// the run: those files stay in the journal for the next run anyway).
-    pub fn finish(mut self, retry: bool) -> Vec<PathBuf> {
+    /// Waits until `path`'s volume has `need` bytes free, as long as queued
+    /// evictions may still free some. Returns the free space seen last.
+    pub fn wait_for_space(&self, path: &Path, need: u64) -> anyhow::Result<u64> {
+        loop {
+            let free = crate::util::free_space(path)?;
+            if free >= need || self.cancel.requested() || self.queued.lock().unwrap().is_empty() {
+                return Ok(free);
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    /// Waits for the queued evictions. Files that could not be evicted get one
+    /// more try after a pause (not when the user stopped the run). Returns the
+    /// files that stay downloaded: the caller keeps them in its journal, so
+    /// the next run tries again.
+    pub fn finish(mut self) -> Vec<PathBuf> {
         drop(self.tx.take());
         for w in self.workers.drain(..) {
             let _ = w.join();
         }
         let failed = std::mem::take(&mut *self.failed.lock().unwrap());
-        if failed.is_empty() || !retry {
+        if failed.is_empty() || self.cancel.requested() {
             return failed;
         }
         self.reporter.line(&format!(
@@ -184,12 +221,18 @@ impl Evictor {
             failed.len(),
             EVICT_RETRY_PAUSE.as_secs()
         ));
-        thread::sleep(EVICT_RETRY_PAUSE);
+        let until = Instant::now() + EVICT_RETRY_PAUSE;
+        while Instant::now() < until && !self.cancel.requested() {
+            thread::sleep(Duration::from_millis(200));
+        }
         let still: Vec<PathBuf> = failed
             .into_iter()
             .filter(|p| {
                 matches!(self.cloud.is_dataless_path(p), Ok(false))
-                    && self.cloud.evict_with_retry(p).is_err()
+                    && self
+                        .cloud
+                        .evict_with_retry(p, &|| self.cancel.requested())
+                        .is_err()
             })
             .collect();
         for p in still.iter().take(20) {

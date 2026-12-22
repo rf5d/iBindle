@@ -6,16 +6,18 @@
 pub mod cloud;
 pub mod engine;
 pub mod fetch;
+pub mod journal;
 pub mod mirror;
 pub mod repo;
 pub mod report;
 pub mod source;
+pub mod ssh;
 pub mod util;
 
 pub use cloud::{Cloud, FakeCloud};
 pub use engine::{BackupConfig, BackupOutcome, run_backup};
 pub use mirror::{DeletedPolicy, MirrorConfig, MirrorOutcome, PolicyRequired, run_mirror};
-pub use repo::RepoSpec;
+pub use repo::{RepoSpec, Retention, WrongPassword};
 pub use report::{Cancel, Phase, Progress, Reporter, StdoutReporter};
 pub use rustic_core::jiff;
 

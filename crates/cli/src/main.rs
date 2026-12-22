@@ -11,7 +11,7 @@ use ibindle_core::mirror::POLICY_EXPLANATION_EN;
 use ibindle_core::util::{FsKind, default_icloud_root, human, journal_path};
 use ibindle_core::{
     BackupConfig, Cancel, Cloud, DeletedPolicy, FakeCloud, MirrorConfig, PolicyRequired, RepoSpec,
-    StdoutReporter, native_cloud,
+    Retention, StdoutReporter, native_cloud,
 };
 
 #[derive(Parser)]
@@ -90,16 +90,16 @@ struct TransferArgs {
     /// Never let free space on this Mac drop below this many gigabytes
     #[arg(long, default_value_t = 5)]
     min_free_gb: u64,
-    /// Per-file download timeout, seconds
+    /// Per-file download timeout, seconds (big files get more, by size)
     #[arg(long, default_value_t = 900)]
     timeout: u64,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
 enum PolicyArg {
-    /// Move to _Архив/<date>/, delete after --archive-days
+    /// Move to _Archive/<date>/, delete after --archive-days
     Archive,
-    /// Move to _Архив/<date>/, never delete
+    /// Move to _Archive/<date>/, never delete
     Keep,
     /// Delete immediately (the copy exactly follows iCloud)
     Delete,
@@ -132,6 +132,19 @@ enum Cmd {
         /// Stop after N batches
         #[arg(long)]
         max_batches: Option<usize>,
+        /// After a finished backup, delete old snapshots except the newest one
+        /// of each of the last N days
+        #[arg(long, value_name = "N", default_value_t = 0)]
+        keep_daily: u16,
+        /// … weeks
+        #[arg(long, value_name = "N", default_value_t = 0)]
+        keep_weekly: u16,
+        /// … months
+        #[arg(long, value_name = "N", default_value_t = 0)]
+        keep_monthly: u16,
+        /// … years. Without any --keep option all snapshots are kept
+        #[arg(long, value_name = "N", default_value_t = 0)]
+        keep_yearly: u16,
         #[command(flatten)]
         transfer: TransferArgs,
         #[command(flatten)]
@@ -198,14 +211,14 @@ enum Cmd {
 
 fn main() {
     // Exit quietly when the output pipe closes (e.g. `| head`).
-    // SAFETY: setting a signal disposition at startup, before any threads.
+    // SAFETY: a signal disposition and an environment variable, set at
+    // startup, before any threads.
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        ibindle_core::ssh::init();
     }
-    env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("warn,opendal::services=error"),
-    )
-    .init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,opendal=off"))
+        .init();
     let cancel = Cancel::default();
     let c = cancel.clone();
     ctrlc::set_handler(move || {
@@ -218,7 +231,13 @@ fn main() {
     })
     .expect("install Ctrl-C handler");
 
-    if let Err(e) = run(Cli::parse(), &cancel) {
+    let result = run(Cli::parse(), &cancel);
+    ibindle_core::ssh::finish();
+    if let Ok(all_saved) = result {
+        // Like restic: 3 = finished, but some files could not be read or copied.
+        std::process::exit(if all_saved { 0 } else { 3 });
+    }
+    if let Err(e) = result {
         if e.downcast_ref::<PolicyRequired>().is_some() {
             eprintln!("{POLICY_EXPLANATION_EN}\n");
             eprintln!("Run the mirror again with one of:");
@@ -234,7 +253,8 @@ fn main() {
     }
 }
 
-fn run(cli: Cli, cancel: &Cancel) -> Result<()> {
+/// Runs the command. Ok(false): done, but some files were left out.
+fn run(cli: Cli, cancel: &Cancel) -> Result<bool> {
     let reporter = Arc::new(StdoutReporter::default());
     match cli.cmd {
         Cmd::FakeSetup {
@@ -264,6 +284,10 @@ fn run(cli: Cli, cancel: &Cancel) -> Result<()> {
             root,
             batch_mb,
             max_batches,
+            keep_daily,
+            keep_weekly,
+            keep_monthly,
+            keep_yearly,
             transfer,
             cloud,
         } => {
@@ -283,20 +307,45 @@ fn run(cli: Cli, cancel: &Cancel) -> Result<()> {
             cfg.min_free = transfer.min_free_gb * 1024 * 1024 * 1024;
             cfg.timeout = Duration::from_secs(transfer.timeout);
             cfg.max_batches = max_batches;
+            let keep = Retention {
+                daily: keep_daily,
+                weekly: keep_weekly,
+                monthly: keep_monthly,
+                yearly: keep_yearly,
+            };
+            cfg.retention = [keep_daily, keep_weekly, keep_monthly, keep_yearly]
+                .iter()
+                .any(|n| *n > 0)
+                .then_some(keep);
             println!(
                 "Cloud: {}   repository: {}",
                 cloud_impl.name(),
                 spec.display()
             );
-            ibindle_core::run_backup(&spec, &repo.password()?, cloud_impl, &cfg, reporter, cancel)?;
+            let out = ibindle_core::run_backup(
+                &spec,
+                &repo.password()?,
+                cloud_impl,
+                &cfg,
+                reporter,
+                cancel,
+            )?;
+            if out.unreadable > 0 {
+                eprintln!(
+                    "warning: {} files or folders could not be read",
+                    out.unreadable
+                );
+            }
+            return Ok(out.failed == 0 && out.unreadable == 0);
         }
         Cmd::Snapshots { repo } => {
             let spec = repo.spec()?;
+            let snapshots = spec.snapshots(&repo.password()?)?;
             println!(
                 "{:<10} {:<20} {:<20} {:>8} {:>10}  paths",
                 "id", "time", "tags", "files", "added"
             );
-            for s in spec.snapshots(&repo.password()?)? {
+            for s in snapshots {
                 let (files, added) = s
                     .summary
                     .as_ref()
@@ -381,25 +430,23 @@ fn run(cli: Cli, cancel: &Cancel) -> Result<()> {
             .canonicalize()
             .context("source folder")?;
             let cloud_impl = cloud.cloud(&source)?;
-            let cfg = MirrorConfig {
-                journal: journal_path("mirror", &dest.to_string_lossy(), &source)?,
-                source,
-                dest,
-                policy,
-                change_policy,
-                parallel: transfer.parallel.max(1),
-                batch_files: transfer.batch_files.max(1),
-                min_free: transfer.min_free_gb * 1024 * 1024 * 1024,
-                timeout: Duration::from_secs(transfer.timeout),
-                dry_run,
-                assume_fs: assume_fs.map(|f| match f {
-                    FsArg::Fat32 => FsKind::Fat32,
-                    FsArg::Exfat => FsKind::ExFat,
-                    FsArg::Smb => FsKind::Smb,
-                }),
-            };
-            ibindle_core::run_mirror(cloud_impl, &cfg, reporter, cancel)?;
+            let journal = journal_path("mirror", &dest.to_string_lossy(), &source)?;
+            let mut cfg = MirrorConfig::new(source, dest, journal);
+            cfg.policy = policy;
+            cfg.change_policy = change_policy;
+            cfg.parallel = transfer.parallel.max(1);
+            cfg.batch_files = transfer.batch_files.max(1);
+            cfg.min_free = transfer.min_free_gb * 1024 * 1024 * 1024;
+            cfg.timeout = Duration::from_secs(transfer.timeout);
+            cfg.dry_run = dry_run;
+            cfg.assume_fs = assume_fs.map(|f| match f {
+                FsArg::Fat32 => FsKind::Fat32,
+                FsArg::Exfat => FsKind::ExFat,
+                FsArg::Smb => FsKind::Smb,
+            });
+            let out = ibindle_core::run_mirror(cloud_impl, &cfg, reporter, cancel)?;
+            return Ok(out.failed.is_empty());
         }
     }
-    Ok(())
+    Ok(true)
 }

@@ -29,16 +29,60 @@ pub fn human_duration(d: Duration) -> String {
     }
 }
 
-pub fn free_space(path: &Path) -> Result<u64> {
+/// `statfs` rather than `statvfs`: on macOS the latter has 32-bit block
+/// counts, which overflow on volumes over 16 TB (a big NAS share).
+fn statfs(path: &Path) -> Result<libc::statfs> {
     let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
     // SAFETY: zeroed POD out-struct.
-    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: valid NUL-terminated path and a properly sized out-struct.
-    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("statvfs");
+    if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("statfs {}", path.display()));
     }
+    Ok(st)
+}
+
+pub fn free_space(path: &Path) -> Result<u64> {
+    let st = statfs(path)?;
     #[allow(clippy::unnecessary_cast)]
-    Ok(st.f_bavail as u64 * st.f_frsize as u64)
+    Ok(st.f_bavail as u64 * st.f_bsize as u64)
+}
+
+/// Replaces a file in one step (temp file, flush, rename), so that a crash or
+/// a power cut leaves either the old or the new content, never half of it.
+pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let mut f = std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+    f.write_all(data)?;
+    flush_ordered(&f)?;
+    drop(f);
+    std::fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))
+}
+
+/// Makes sure the file's data reaches the disk before anything written later
+/// (such as the rename that puts the file in place). Much cheaper than a full
+/// flush of the drive's cache (`File::sync_all` on macOS) for every file.
+pub fn flush_ordered(f: &std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = f.as_raw_fd();
+    // SAFETY: `fd` is an open file descriptor for the duration of the call.
+    #[cfg(target_os = "macos")]
+    if unsafe { libc::fcntl(fd, libc::F_BARRIERFSYNC) } == 0 {
+        return Ok(());
+    }
+    // Other systems, and file systems without barriers (SMB, exFAT).
+    // SAFETY: as above.
+    if unsafe { libc::fsync(fd) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub fn home() -> Result<PathBuf> {
@@ -96,6 +140,31 @@ pub fn hostname() -> String {
     String::from_utf8_lossy(&buf[..end]).into_owned()
 }
 
+/// True if two host names are the same Mac: macOS reports "studio",
+/// "studio.local" or "studio.lan" depending on the network it is in.
+pub fn same_host(a: &str, b: &str) -> bool {
+    let short = |s: &str| s.split('.').next().unwrap_or(s).to_lowercase();
+    short(a) == short(b)
+}
+
+/// Unicode-normalized (NFC) text. "й" can be one character or "и" plus a mark;
+/// HFS+ and SMB list names in the second form even if they were written in the
+/// first, so names must be normalized before they are compared.
+pub fn nfc(s: &str) -> std::borrow::Cow<'_, str> {
+    icu_normalizer::ComposingNormalizerBorrowed::new_nfc().normalize(s)
+}
+
+/// Items in a folder that are never backed up: Finder's view settings, and
+/// iCloud Drive's own trash (`.Trash` at the top of the folder).
+pub fn is_junk(root: &Path, path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n == ".DS_Store")
+        || path
+            .strip_prefix(root)
+            .ok()
+            .and_then(|r| r.components().next())
+            .is_some_and(|c| c.as_os_str() == ".Trash")
+}
+
 /// Kind of filesystem a destination folder lives on; decides which file
 /// names and sizes it can hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,13 +198,7 @@ impl FsKind {
 
 #[cfg(target_os = "macos")]
 pub fn fs_kind(path: &Path) -> Result<FsKind> {
-    let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
-    // SAFETY: zeroed POD out-struct.
-    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: valid NUL-terminated path and a properly sized out-struct.
-    if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("statfs");
-    }
+    let st = statfs(path)?;
     let name: Vec<u8> = st
         .f_fstypename
         .iter()
@@ -152,13 +215,7 @@ pub fn fs_kind(path: &Path) -> Result<FsKind> {
 
 #[cfg(not(target_os = "macos"))]
 pub fn fs_kind(path: &Path) -> Result<FsKind> {
-    let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
-    // SAFETY: zeroed POD out-struct.
-    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: valid NUL-terminated path and a properly sized out-struct.
-    if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("statfs");
-    }
+    let st = statfs(path)?;
     #[allow(clippy::unnecessary_cast)]
     Ok(match st.f_type as i64 {
         0x4d44 => FsKind::Fat32,
@@ -217,3 +274,24 @@ impl std::fmt::Display for AlreadyRunning {
 }
 
 impl std::error::Error for AlreadyRunning {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_names_and_unicode() {
+        assert!(same_host("Studio-M2.local", "studio-m2"));
+        assert!(!same_host("studio", "macbook"));
+        assert_eq!(nfc("и\u{306}"), "й");
+    }
+
+    #[test]
+    fn junk_is_only_what_we_mean() {
+        let root = Path::new("/r");
+        assert!(is_junk(root, Path::new("/r/a/.DS_Store")));
+        assert!(is_junk(root, Path::new("/r/.Trash/x.txt")));
+        assert!(!is_junk(root, Path::new("/r/a/.Trash/x.txt")));
+        assert!(!is_junk(root, Path::new("/r/a.txt")));
+    }
+}

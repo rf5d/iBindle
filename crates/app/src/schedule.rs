@@ -38,11 +38,72 @@ impl Schedule {
         }
     }
 
-    /// When the job should run next (it may be in the past: then it is due).
-    /// `since`: when the schedule was set; `last`: when the job last finished.
-    pub fn next_run(&self, since: i64, last: Option<i64>, tz: &TimeZone) -> Option<Timestamp> {
-        let base = since.max(last.unwrap_or(0));
-        let base = Timestamp::from_second(base).ok()?;
+    /// The latest scheduled time that has come and was not followed by a run:
+    /// the job should start now. `since`: when the schedule was set; `last`:
+    /// when the job last finished.
+    ///
+    /// The time also identifies the run. If the job does not start (taken out
+    /// of the queue, disk not connected), it is due again at the next
+    /// scheduled time, not never.
+    pub fn due(
+        &self,
+        since: i64,
+        last: Option<i64>,
+        now: Timestamp,
+        tz: &TimeZone,
+    ) -> Option<Timestamp> {
+        let first = self.after(
+            Timestamp::from_second(since.max(last.unwrap_or(0))).ok()?,
+            tz,
+        )?;
+        if first > now {
+            return None;
+        }
+        match *self {
+            Schedule::Manual => None,
+            Schedule::Hours { hours } => {
+                let step = i64::from(hours.max(1)) * 3600;
+                let passed = (now.as_second() - first.as_second()) / step;
+                Timestamp::from_second(first.as_second() + passed * step).ok()
+            }
+            Schedule::Daily { .. } => {
+                let mut at = first;
+                let recent = now.checked_sub(49.hours()).ok()?;
+                if recent > first {
+                    at = self.after(recent, tz)?;
+                }
+                while let Some(next) = self.after(at, tz)
+                    && next <= now
+                {
+                    at = next;
+                }
+                Some(at)
+            }
+        }
+    }
+
+    /// The next scheduled time from `now` on, for display.
+    pub fn next_run(
+        &self,
+        since: i64,
+        last: Option<i64>,
+        now: Timestamp,
+        tz: &TimeZone,
+    ) -> Option<Timestamp> {
+        match self.due(since, last, now, tz) {
+            Some(at) => match *self {
+                Schedule::Hours { hours } => at.checked_add(i64::from(hours.max(1)).hours()).ok(),
+                _ => self.after(now, tz),
+            },
+            None => self.after(
+                Timestamp::from_second(since.max(last.unwrap_or(0))).ok()?,
+                tz,
+            ),
+        }
+    }
+
+    /// The first scheduled time after `base`.
+    fn after(&self, base: Timestamp, tz: &TimeZone) -> Option<Timestamp> {
         match *self {
             Schedule::Manual => None,
             Schedule::Hours { hours } => base.checked_add((hours.max(1) as i64).hours()).ok(),
@@ -100,23 +161,43 @@ mod tests {
     fn daily_runs_at_the_next_time_after_the_last_run() {
         let tz = TimeZone::UTC;
         let s = Schedule::Daily { minutes: 3 * 60 };
+        let at = |t: &str| Timestamp::from_second(ts(t)).unwrap();
         // Set up in the afternoon: first run tomorrow at 03:00, not right away.
         let since = ts("2026-12-21T15:00:00");
+        assert_eq!(s.due(since, None, at("2026-12-21T16:00:00"), &tz), None);
         assert_eq!(
-            s.next_run(since, None, &tz).unwrap().as_second(),
-            ts("2026-12-22T03:00:00")
+            s.next_run(since, None, at("2026-12-21T16:00:00"), &tz),
+            Some(at("2026-12-22T03:00:00"))
+        );
+        assert_eq!(
+            s.due(since, None, at("2026-12-22T03:00:10"), &tz),
+            Some(at("2026-12-22T03:00:00"))
         );
         // Ran (and finished) at 03:40: next one the day after.
-        let last = ts("2026-12-22T03:40:00");
+        let last = Some(ts("2026-12-22T03:40:00"));
+        assert_eq!(s.due(since, last, at("2026-12-22T09:00:00"), &tz), None);
         assert_eq!(
-            s.next_run(since, Some(last), &tz).unwrap().as_second(),
-            ts("2026-12-23T03:00:00")
+            s.next_run(since, last, at("2026-12-22T09:00:00"), &tz),
+            Some(at("2026-12-23T03:00:00"))
         );
-        // Last finished before 03:00 today: due today at 03:00.
-        let last = ts("2026-12-23T01:00:00");
+    }
+
+    #[test]
+    fn a_run_that_did_not_happen_is_due_again_the_next_day() {
+        let tz = TimeZone::UTC;
+        let s = Schedule::Daily { minutes: 3 * 60 };
+        let at = |t: &str| Timestamp::from_second(ts(t)).unwrap();
+        let since = ts("2026-12-01T15:00:00");
+        for day in ["05", "06", "20"] {
+            assert_eq!(
+                s.due(since, None, at(&format!("2026-12-{day}T04:00:00")), &tz),
+                Some(at(&format!("2026-12-{day}T03:00:00")))
+            );
+        }
+        // While it is due, the next time shown is the following one.
         assert_eq!(
-            s.next_run(since, Some(last), &tz).unwrap().as_second(),
-            ts("2026-12-23T03:00:00")
+            s.next_run(since, None, at("2026-12-06T04:00:00"), &tz),
+            Some(at("2026-12-07T03:00:00"))
         );
     }
 
@@ -124,14 +205,24 @@ mod tests {
     fn hours_count_from_the_last_run() {
         let tz = TimeZone::UTC;
         let s = Schedule::Hours { hours: 6 };
+        let at = |t: &str| Timestamp::from_second(ts(t)).unwrap();
         let since = ts("2026-12-21T10:00:00");
+        let last = Some(ts("2026-12-21T12:30:00"));
+        assert_eq!(s.due(since, last, at("2026-12-21T18:00:00"), &tz), None);
         assert_eq!(
-            s.next_run(since, Some(ts("2026-12-21T12:30:00")), &tz)
-                .unwrap()
-                .as_second(),
-            ts("2026-12-21T18:30:00")
+            s.next_run(since, last, at("2026-12-21T18:00:00"), &tz),
+            Some(at("2026-12-21T18:30:00"))
         );
-        assert_eq!(Schedule::Manual.next_run(since, None, &tz), None);
+        assert_eq!(
+            s.due(since, last, at("2026-12-22T01:00:00"), &tz),
+            Some(at("2026-12-22T00:30:00"))
+        );
+        let m = Schedule::Manual;
+        assert_eq!(m.due(since, None, at("2026-12-30T00:00:00"), &tz), None);
+        assert_eq!(
+            m.next_run(since, None, at("2026-12-30T00:00:00"), &tz),
+            None
+        );
     }
 
     #[test]

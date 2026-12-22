@@ -1,25 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The app: a menu bar icon with a short status menu, and the main window
-//! (jobs on the left, the selected job's tabs on the right). A 1-second timer
-//! copies the worker's status into both and starts queued jobs one by one.
+//! (jobs on the left, the selected job's tabs on the right). A timer copies the
+//! worker's status into both and starts scheduled and queued jobs one by one.
 //!
 //! All AppKit calls happen on the main thread (enforced by `MainThreadMarker`
 //! and `MainThreadOnly`). Jobs run on a worker thread that only touches
 //! `Shared` (a Mutex), never AppKit.
 
 use crate::i18n::t;
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use anyhow::{Result, anyhow, bail};
 use ibindle_core::mirror::{self, MirrorSettings, POLICY_EXPLANATION, POLICY_EXPLANATION_EN};
-use ibindle_core::repo::{is_complete, snapshot_files};
+use ibindle_core::repo::{SnapEntry, SnapshotFile, is_complete, snapshot_files};
 use ibindle_core::util::{journal_path, timestamp};
 use ibindle_core::{
-    BackupConfig, Cancel, DeletedPolicy, MirrorConfig, RepoSpec, Reporter, native_cloud,
-    run_backup, run_mirror,
+    BackupConfig, Cancel, DeletedPolicy, MirrorConfig, RepoSpec, Reporter, WrongPassword,
+    native_cloud, run_backup, run_mirror,
 };
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
@@ -37,12 +38,12 @@ use objc2_foundation::{
     ns_string,
 };
 
-use crate::restore::Tree;
 use crate::settings::{SettingsUi, friendly_path};
 use crate::state::{
-    Activity, AppConfig, AppReporter, History, JobCfg, JobKind, Shared, config_path, keychain_get,
-    keychain_set, load_secrets, log_path, spec_key, store_secrets,
+    Activity, AppConfig, AppReporter, History, JobCfg, JobKind, Level, Shared, config_path,
+    keychain_get, keychain_set, load_secrets, log_path, spec_key, store_secrets, without_secrets,
 };
+use crate::tree::Tree;
 use crate::window::{
     MainUi, Row, RowState, TAB_OVERVIEW, TAB_RESTORE, TAB_SETTINGS, set_status_icon,
 };
@@ -56,6 +57,11 @@ pub struct Ivars {
     /// job list they were built for (rebuilt when it changes).
     menu_lines: RefCell<Vec<Retained<NSMenuItem>>>,
     menu_sig: RefCell<String>,
+    /// What the menu shows now (title, symbol), to touch only what changed.
+    menu_shown: RefCell<Vec<(String, &'static str)>>,
+    badge_shown: RefCell<String>,
+    last_symbol: Cell<&'static str>,
+    ticks: Cell<u32>,
     run_all_item: OnceCell<Retained<NSMenuItem>>,
     stop_item: OnceCell<Retained<NSMenuItem>>,
     timer: OnceCell<Retained<NSTimer>>,
@@ -69,6 +75,19 @@ pub struct Ivars {
     schedule_started: RefCell<std::collections::HashMap<String, i64>>,
     /// The app's settings window, built when first opened.
     prefs: RefCell<Option<crate::prefs::PrefsUi>>,
+    /// Results of reading a backup in the background for the Restore tab.
+    loaded: Arc<Mutex<Vec<Loaded>>>,
+    /// Background reads whose results have not been shown yet; the timer
+    /// `pollLoaded:` runs while there are any.
+    loading: Cell<usize>,
+}
+
+/// What the background thread read for the Restore tab.
+struct Loaded {
+    job: String,
+    /// The snapshot whose contents these are; None: the list was read as well.
+    snapshot: Option<String>,
+    result: Result<(Vec<SnapshotFile>, Vec<SnapEntry>)>,
 }
 
 /// The snapshot list loaded in the Restore tab, and what is needed to read it.
@@ -146,7 +165,7 @@ define_class!(
         #[unsafe(method(jobRun:))]
         fn job_run(&self, _sender: Option<&AnyObject>) {
             if let Some(id) = self.selected_id() {
-                self.guard(|| self.enqueue(&[id]));
+                self.guard(|| self.enqueue(&[id], true));
             }
         }
 
@@ -173,7 +192,7 @@ define_class!(
                     .filter(|j| j.configured())
                     .map(|j| j.id.clone())
                     .collect();
-                self.enqueue(&ids)
+                self.enqueue(&ids, true)
             });
         }
 
@@ -320,6 +339,11 @@ define_class!(
             self.guard(|| self.save_schedule());
         }
 
+        #[unsafe(method(settingsRetention:))]
+        fn settings_retention(&self, _sender: Option<&AnyObject>) {
+            self.guard(|| self.save_retention());
+        }
+
         #[unsafe(method(settingsChangePolicy:))]
         fn settings_change_policy(&self, _sender: Option<&AnyObject>) {
             self.guard(|| self.change_policy());
@@ -379,7 +403,32 @@ define_class!(
         fn tick(&self, _timer: &NSTimer) {
             self.run_scheduled();
             self.start_next_queued();
-            self.refresh();
+            // Nothing runs and nobody looks: leave the CPU asleep, and only
+            // now and then renew what depends on the date ("today", "yesterday").
+            let n = self.ivars().ticks.get().wrapping_add(1);
+            self.ivars().ticks.set(n);
+            let busy = {
+                let mut s = self.ivars().shared.status.lock().unwrap();
+                let changed = std::mem::take(&mut s.changed);
+                changed || s.running.is_some() || !s.queue.is_empty()
+            };
+            if busy || self.main_visible() || n.is_multiple_of(60) {
+                self.refresh();
+            }
+        }
+
+        /// Runs a few times a second while the Restore tab is being filled.
+        #[unsafe(method(pollLoaded:))]
+        fn poll_loaded(&self, timer: &NSTimer) {
+            let loaded = std::mem::take(&mut *self.ivars().loaded.lock().unwrap());
+            let left = self.ivars().loading.get().saturating_sub(loaded.len());
+            self.ivars().loading.set(left);
+            if left == 0 {
+                timer.invalidate();
+            }
+            for l in loaded {
+                self.guard(|| self.show_loaded(l));
+            }
         }
     }
 );
@@ -464,11 +513,17 @@ impl Delegate {
                 true,
             )
         };
+        // Lets macOS bundle the wake-ups with others.
+        timer.setTolerance(0.3);
         let _ = iv.timer.set(timer);
+        History::note_interrupted();
+        iv.shared.refresh_dest_info();
         self.refresh();
 
-        // No jobs yet: open the window so the user sees where to start.
-        if AppConfig::load().map(|c| c.jobs.is_empty()).unwrap_or(true) {
+        // No jobs yet: open the window so the user sees where to start. Also
+        // after a restart from the settings (`--show`, see `relaunch`).
+        let no_jobs = AppConfig::load().map(|c| c.jobs.is_empty()).unwrap_or(true);
+        if no_jobs || std::env::args().any(|a| a == "--show") {
             self.show_main(None);
         }
     }
@@ -491,7 +546,12 @@ impl Delegate {
             .map(|j| (j.name.clone(), shared.job_line(j, &hist)))
             .collect();
         self.refresh_menu(&cfg, &lines);
-        self.refresh_window(&cfg, &lines);
+        self.refresh_window(&cfg, &hist, &lines);
+    }
+
+    fn main_visible(&self) -> bool {
+        let main = self.ivars().main.borrow();
+        main.as_ref().is_some_and(|m| m.window.isVisible())
     }
 
     fn refresh_menu(&self, cfg: &AppConfig, lines: &[(String, (String, &'static str))]) {
@@ -518,12 +578,23 @@ impl Delegate {
                 menu.insertItem_atIndex(it, i as NSInteger);
             }
             *iv.menu_lines.borrow_mut() = new;
+            iv.menu_shown.borrow_mut().clear();
             *iv.menu_sig.borrow_mut() = sig;
         }
         if !cfg.jobs.is_empty() {
-            for (it, (name, (text, symbol))) in iv.menu_lines.borrow().iter().zip(lines) {
-                it.setTitle(&NSString::from_str(&format!("{name}: {text}")));
-                set_icon(it, symbol);
+            let mut shown = iv.menu_shown.borrow_mut();
+            shown.resize(lines.len(), Default::default());
+            let items = iv.menu_lines.borrow();
+            for ((it, (name, (text, symbol))), was) in items.iter().zip(lines).zip(&mut *shown) {
+                let title = format!("{name}: {text}");
+                if was.0 != title {
+                    it.setTitle(&NSString::from_str(&title));
+                    was.0 = title;
+                }
+                if was.1 != *symbol {
+                    set_icon(it, symbol);
+                    was.1 = symbol;
+                }
             }
         }
         if let Some(it) = iv.run_all_item.get() {
@@ -537,14 +608,22 @@ impl Delegate {
                 t("Прервать немедленно")
             }));
         }
-        if let Some(item) = iv.status_item.get()
+        let badge = format!("☁︎{}", iv.shared.badge());
+        if *iv.badge_shown.borrow() != badge
+            && let Some(item) = iv.status_item.get()
             && let Some(button) = item.button(mtm)
         {
-            button.setTitle(&NSString::from_str(&format!("☁︎{}", iv.shared.badge())));
+            button.setTitle(&NSString::from_str(&badge));
+            *iv.badge_shown.borrow_mut() = badge;
         }
     }
 
-    fn refresh_window(&self, cfg: &AppConfig, lines: &[(String, (String, &'static str))]) {
+    fn refresh_window(
+        &self,
+        cfg: &AppConfig,
+        hist: &History,
+        lines: &[(String, (String, &'static str))],
+    ) {
         let iv = self.ivars();
         let main = iv.main.borrow();
         let Some(ui) = main.as_ref() else { return };
@@ -593,7 +672,7 @@ impl Delegate {
         o.dest
             .setStringValue(&NSString::from_str(&tr!("Куда: {}", dest_text(&job))));
         o.schedule
-            .setStringValue(&NSString::from_str(&schedule_text(&job)));
+            .setStringValue(&NSString::from_str(&schedule_text(&job, hist)));
 
         // Both sections are always shown (hiding views inside a stack view
         // drops their layout constraints and made the panel jump).
@@ -636,13 +715,19 @@ impl Delegate {
             }
         }
 
-        let hist = History::load();
-        let (mut last, symbol) = crate::state::idle_line(&job, &hist);
+        let (mut last, symbol) = {
+            let s = iv.shared.status.lock().unwrap();
+            crate::state::idle_line(&job, hist, s.dest_info.get(&job.id))
+        };
         if (symbol == "clock") && (is_running || queued.is_some()) {
             last = t("ещё не было — это первый запуск").into();
         }
         o.last.setStringValue(&NSString::from_str(&last));
-        set_status_icon(&o.last_icon, symbol);
+        // Long error texts do not fit on the line.
+        o.last.setToolTip(Some(&NSString::from_str(&last)));
+        if iv.last_symbol.replace(symbol) != symbol {
+            set_status_icon(&o.last_icon, symbol);
+        }
 
         o.run
             .setEnabled(job.configured() && !is_running && queued.is_none());
@@ -660,6 +745,8 @@ impl Delegate {
             &o.stop,
             if queued.is_some() {
                 t("Убрать из очереди")
+            } else if is_running && stops > 0 {
+                t("Прервать немедленно")
             } else {
                 t("Остановить")
             },
@@ -727,13 +814,7 @@ impl Delegate {
         }
         // The Dock icon: change it now unless the main window is open
         // (an open main window always has one).
-        let main_open = self
-            .ivars()
-            .main
-            .borrow()
-            .as_ref()
-            .is_some_and(|m| m.window.isVisible());
-        if !main_open {
+        if !self.main_visible() {
             NSApplication::sharedApplication(self.mtm())
                 .setActivationPolicy(crate::prefs::idle_policy());
             // Switching to a menu bar app hides the app; keep the settings in front.
@@ -976,6 +1057,8 @@ impl Delegate {
             }
             ui.window.makeKeyAndOrderFront(None);
         }
+        self.ivars().shared.refresh_dest_info();
+        self.refresh();
     }
 
     fn select_job_row(&self, row: usize) {
@@ -1098,7 +1181,7 @@ impl Delegate {
         let Some(job) = self.selected_job() else {
             return Ok(());
         };
-        let Some(name) = self.ask_text("Переименовать задание", t("Новое название:"), &job.name)
+        let Some(name) = self.ask_text(t("Переименовать задание"), t("Новое название:"), &job.name)
         else {
             return Ok(());
         };
@@ -1271,7 +1354,6 @@ impl Delegate {
         Ok(())
     }
 
-    /// Changes a job saved in the config.
     fn save_schedule(&self) -> Result<()> {
         let Some(id) = self.selected_id() else {
             return Ok(());
@@ -1297,7 +1379,7 @@ impl Delegate {
         let now = ibindle_core::jiff::Timestamp::now();
         {
             let mut last = self.ivars().schedule_checked.borrow_mut();
-            if last.is_some_and(|t| now.as_second() - t < 15) {
+            if last.is_some_and(|t| (0..15).contains(&(now.as_second() - t))) {
                 return;
             }
             *last = Some(now.as_second());
@@ -1307,13 +1389,10 @@ impl Delegate {
         let tz = ibindle_core::jiff::tz::TimeZone::system();
         let mut due = vec![];
         for job in cfg.jobs.iter().filter(|j| j.configured()) {
-            let last = hist.jobs.get(&job.id).map(|r| r.finished_unix);
-            let Some(at) = job.schedule.next_run(job.schedule_since, last, &tz) else {
+            let last = hist.last_finished(&job.id);
+            let Some(at) = job.schedule.due(job.schedule_since, last, now, &tz) else {
                 continue;
             };
-            if at > now {
-                continue;
-            }
             // Queue each scheduled run once (the run then updates `last`).
             let mut started = self.ivars().schedule_started.borrow_mut();
             if started.get(&job.id) == Some(&at.as_second()) {
@@ -1331,10 +1410,39 @@ impl Delegate {
                 shared: self.ivars().shared.clone(),
             }
             .line(&format!("Scheduled run: {}", names.join(", ")));
-            self.guard(|| self.enqueue(&due));
+            self.guard(|| self.enqueue(&due, false));
         }
     }
 
+    /// "Keep snapshots" was changed. Anything but "all" deletes data later, so
+    /// it is confirmed.
+    fn save_retention(&self) -> Result<()> {
+        let Some(job) = self.selected_job() else {
+            return Ok(());
+        };
+        let mut keep = None;
+        self.with_settings(|ui| keep = ui.read_retention());
+        if keep == job.retention {
+            return Ok(());
+        }
+        if keep.is_some()
+            && self.alert(
+                t("Удалять старые снапшоты?"),
+                t(
+                    "После каждого полного бэкапа iBindle будет удалять снапшоты этой папки, которые не попадают под выбранное правило. Вернуть их будет нельзя. Последний снапшот остаётся всегда.",
+                ),
+                &[t("Удалять по правилу"), t("Отмена")],
+                NSAlertStyle::Warning,
+                None,
+            ) != 0
+        {
+            self.with_settings(|ui| ui.fill_retention(job.retention));
+            return Ok(());
+        }
+        self.update_job(&job.id, |j| j.retention = keep)
+    }
+
+    /// Changes a job saved in the config.
     fn update_job(&self, id: &str, f: impl FnOnce(&mut JobCfg)) -> Result<()> {
         let mut cfg = AppConfig::load()?;
         let job = cfg
@@ -1485,14 +1593,16 @@ impl Delegate {
                     }
                 }
             };
-            match spec.open(&pw) {
+            match spec.check_password(&pw) {
                 Ok(_) => {
                     if keychain_get(&account).as_deref() != Some(pw.as_str()) {
                         keychain_set(&account, &pw)?;
                     }
+                    let mut s = self.ivars().shared.status.lock().unwrap();
+                    s.bad_passwords.remove(&account);
                     return Ok(Some(pw));
                 }
-                Err(e) if is_wrong_password(&e) => {
+                Err(e) if e.is::<WrongPassword>() => {
                     note = t("Пароль не подошёл. ").into();
                 }
                 Err(e) => {
@@ -1520,13 +1630,8 @@ impl Delegate {
             None => return Ok(()),
         };
         let cfg = AppConfig::load()?;
-        let local = (!full.location.contains(':')).then(|| PathBuf::from(&full.location));
-        let bare_key = {
-            let mut b = full.clone();
-            b.options
-                .retain(|k, _| !crate::state::SECRET_KEYS.contains(&k.as_str()));
-            spec_key(&b)
-        };
+        let local = full.local_path().map(PathBuf::from);
+        let bare_key = spec_key(&without_secrets(&full));
         self.check_dest(&cfg, &job, local.as_deref(), &bare_key)?;
         self.set_settings_status(t("Проверяю доступ…"));
         let exists = full.exists().map_err(|e| {
@@ -1544,8 +1649,8 @@ impl Delegate {
                 self.set_settings_status(t("Отменено."));
                 return Ok(());
             };
-            full.open(&pw).map_err(|e| {
-                if is_wrong_password(&e) {
+            full.check_password(&pw).map_err(|e| {
+                if e.is::<WrongPassword>() {
                     anyhow!("{}", tr!("Пароль не подошёл."))
                 } else {
                     anyhow!(
@@ -1602,6 +1707,10 @@ impl Delegate {
         };
         let bare = store_secrets(&full)?;
         keychain_set(&spec_key(&bare), &pw)?;
+        {
+            let mut s = self.ivars().shared.status.lock().unwrap();
+            s.bad_passwords.remove(&spec_key(&bare));
+        }
         self.update_job(&job.id, |j| j.repo = Some(bare))?;
         // The Restore tab showed the old storage (or nothing).
         *self.ivars().restore.borrow_mut() = None;
@@ -1768,7 +1877,7 @@ impl Delegate {
                 s.queue.retain(|q| *q != job.id);
             } else {
                 drop(s);
-                return self.enqueue(std::slice::from_ref(&job.id));
+                return self.enqueue(std::slice::from_ref(&job.id), true);
             }
         }
         self.refresh();
@@ -1777,8 +1886,9 @@ impl Delegate {
 
     // ------------------------------------------------------------ queue
 
-    /// Puts jobs at the end of the queue (skipping ones already running or queued).
-    fn enqueue(&self, ids: &[String]) -> Result<()> {
+    /// Puts jobs at the end of the queue (skipping ones already running or
+    /// queued). `attended`: the user is here and can answer questions.
+    fn enqueue(&self, ids: &[String], attended: bool) -> Result<()> {
         let cfg = AppConfig::load()?;
         let mut added = 0;
         {
@@ -1789,6 +1899,11 @@ impl Delegate {
                     continue;
                 }
                 s.queue.push_back(id.clone());
+                if attended {
+                    s.unattended.remove(id);
+                } else {
+                    s.unattended.insert(id.clone());
+                }
                 added += 1;
             }
         }
@@ -1811,13 +1926,33 @@ impl Delegate {
             if s.running.is_some() {
                 return;
             }
-            s.queue.pop_front()
+            s.queue.pop_front().map(|id| {
+                let attended = !s.unattended.remove(&id);
+                (id, attended)
+            })
         };
-        let Some(id) = next else { return };
-        self.guard(|| self.start_job(&id));
+        let Some((id, attended)) = next else { return };
+        if attended {
+            self.guard(|| self.start_job(&id, true));
+        } else if let Err(e) = self.start_job(&id, false) {
+            // Nobody is there to read an alert, and an open one would hold up
+            // every later job: record it like any failed run.
+            let name = AppConfig::load()
+                .ok()
+                .and_then(|c| c.job(&id).map(|j| j.name.clone()))
+                .unwrap_or_default();
+            let text = tr!("ошибка: {}", format!("{:#}", e));
+            AppReporter {
+                shared: self.ivars().shared.clone(),
+            }
+            .line(&format!("Could not start «{name}»: {e:#}"));
+            History::record(&id, Level::Failed, &text);
+            crate::prefs::job_finished(&name, Level::Failed, &text);
+        }
     }
 
-    fn start_job(&self, id: &str) -> Result<()> {
+    /// Starts a job. Unless `attended`, it asks nothing: what is missing is an error.
+    fn start_job(&self, id: &str, attended: bool) -> Result<()> {
         let cfg = AppConfig::load()?;
         let Some(job) = cfg.job(id).cloned() else {
             return Ok(());
@@ -1828,18 +1963,58 @@ impl Delegate {
                 let Some(bare) = job.repo.clone() else {
                     return Ok(());
                 };
-                let Some(pw) = self.repo_password(&bare)? else {
-                    return Ok(());
+                if bare.local_path().is_some_and(|p| !p.is_dir()) {
+                    bail!(
+                        "{}",
+                        tr!(
+                            "папка бэкапа недоступна (диск не подключён?): {}",
+                            bare.location
+                        )
+                    );
+                }
+                // The run itself checks the saved password; asking (and
+                // checking here, which takes a while) only without a good one.
+                let account = spec_key(&bare);
+                let known = keychain_get(&account).filter(|_| {
+                    let s = self.ivars().shared.status.lock().unwrap();
+                    !s.bad_passwords.contains(&account)
+                });
+                let pw = match known {
+                    Some(pw) => pw,
+                    None if !attended => bail!(
+                        "{}",
+                        tr!("нет пароля от бэкапа: запустите задание вручную, чтобы ввести его")
+                    ),
+                    None => match self.repo_password(&bare)? {
+                        Some(pw) => pw,
+                        None => return Ok(()),
+                    },
                 };
                 let spec = load_secrets(&bare);
-                let bcfg =
+                let mut bcfg =
                     BackupConfig::new(root.clone(), journal_path("backup", &spec.location, &root)?);
+                bcfg.retention = job.retention;
+                let shared = self.ivars().shared.clone();
                 self.spawn(
                     Activity::Backup,
                     Some(job.id.clone()),
-                    move |rep, cancel| {
-                        let o = run_backup(&spec, &pw, native_cloud()?, &bcfg, rep, cancel)?;
-                        Ok(backup_summary(&o))
+                    move |rep, cancel| match run_backup(
+                        &spec,
+                        &pw,
+                        native_cloud()?,
+                        &bcfg,
+                        rep,
+                        cancel,
+                    ) {
+                        Ok(o) => Ok(backup_summary(&o, cancel.requested())),
+                        Err(e) if e.is::<WrongPassword>() => {
+                            shared.status.lock().unwrap().bad_passwords.insert(account);
+                            bail!(
+                                "{}",
+                                tr!("пароль от бэкапа не подошёл: запустите задание вручную, чтобы ввести новый")
+                            )
+                        }
+                        Err(e) => Err(e),
                     },
                 );
             }
@@ -1847,7 +2022,24 @@ impl Delegate {
                 let Some(dest) = job.mirror.clone() else {
                     return Ok(());
                 };
+                if !dest.is_dir() {
+                    bail!(
+                        "{}",
+                        tr!(
+                            "папка зеркала недоступна (диск не подключён?): {}",
+                            dest.display()
+                        )
+                    );
+                }
                 if mirror::load_settings(&dest)?.is_none() {
+                    if !attended {
+                        bail!(
+                            "{}",
+                            tr!(
+                                "не выбрано, что делать с удалёнными файлами: запустите задание вручную"
+                            )
+                        );
+                    }
                     // Settings missing (new disk, deleted file): ask again, never guess.
                     let Some(policy) = self.ask_policy() else {
                         return Ok(());
@@ -1861,19 +2053,8 @@ impl Delegate {
                         },
                     )?;
                 }
-                let mcfg = MirrorConfig {
-                    journal: journal_path("mirror", &dest.to_string_lossy(), &root)?,
-                    source: root,
-                    dest,
-                    policy: None,
-                    change_policy: false,
-                    parallel: 12,
-                    batch_files: 300,
-                    min_free: 5 * 1024 * 1024 * 1024,
-                    timeout: std::time::Duration::from_secs(900),
-                    dry_run: false,
-                    assume_fs: None,
-                };
+                let journal = journal_path("mirror", &dest.to_string_lossy(), &root)?;
+                let mcfg = MirrorConfig::new(root, dest, journal);
                 self.spawn(
                     Activity::Mirror,
                     Some(job.id.clone()),
@@ -1923,7 +2104,8 @@ impl Delegate {
         }
     }
 
-    /// Reads the snapshot list of the selected job into the Restore tab.
+    /// Reads the snapshot list of the selected job into the Restore tab (in
+    /// the background: remote storage can take many seconds).
     fn load_restore(&self) -> Result<()> {
         let Some(job) = self.selected_job() else {
             return Ok(());
@@ -1931,56 +2113,142 @@ impl Delegate {
         let Some(bare) = job.repo.clone() else {
             return Ok(());
         };
-        let Some(password) = self.repo_password(&bare)? else {
-            return Ok(());
+        let account = spec_key(&bare);
+        let known = keychain_get(&account).filter(|_| {
+            let s = self.ivars().shared.status.lock().unwrap();
+            !s.bad_passwords.contains(&account)
+        });
+        let password = match known {
+            Some(p) => p,
+            None => match self.repo_password(&bare)? {
+                Some(p) => p,
+                None => return Ok(()),
+            },
         };
         let spec = load_secrets(&bare);
-        let mut snaps: Vec<_> = spec
-            .snapshots(&password)?
-            .into_iter()
-            .filter(|s| ibindle_core::engine::is_ours(&s.tags))
-            .collect();
-        snaps.reverse();
-        if snaps.is_empty() {
-            if let Some(ui) = self.ivars().main.borrow().as_ref() {
-                ui.restore.show_message(
-                    t("В этом бэкапе ещё нет ни одного снапшота. Запустите задание на вкладке «Обзор»."),
-                    false,
-                    true,
-                );
-            }
-            return Ok(());
-        }
-        let labels: Vec<String> = snaps.iter().map(snapshot_label).collect();
-        let ids: Vec<String> = snaps.iter().map(|s| s.id.to_string()).collect();
-        if let Some(ui) = self.ivars().main.borrow().as_ref() {
-            ui.restore.set_snapshots(&labels, ids);
-        }
         *self.ivars().restore.borrow_mut() = Some(RestoreState {
             job: job.id.clone(),
             spec,
             password,
         });
-        self.load_restore_tree()
+        if let Some(ui) = self.ivars().main.borrow().as_ref() {
+            ui.restore.show_message(t("Открываю бэкап…"), false, false);
+        }
+        self.load_in_background(None);
+        Ok(())
     }
 
     /// (Re)loads the tree for the snapshot selected in the Restore tab.
     fn load_restore_tree(&self) -> Result<()> {
-        let (spec, password) = match self.ivars().restore.borrow().as_ref() {
-            Some(st) => (st.spec.clone(), st.password.clone()),
-            None => return Ok(()),
-        };
         let id = self
             .ivars()
             .main
             .borrow()
             .as_ref()
             .and_then(|ui| ui.restore.selected_snapshot());
-        let Some(id) = id else { return Ok(()) };
-        let entries = spec.list_snapshot(&password, &id)?;
-        if let Some(ui) = self.ivars().main.borrow().as_ref() {
-            ui.restore.set_tree(Tree::build(&entries));
+        if let Some(id) = id {
+            if let Some(ui) = self.ivars().main.borrow().as_ref() {
+                ui.restore.set_loading();
+            }
+            self.load_in_background(Some(id));
         }
+        Ok(())
+    }
+
+    fn load_in_background(&self, snapshot: Option<String>) {
+        let (job, spec, password) = match self.ivars().restore.borrow().as_ref() {
+            Some(st) => (st.job.clone(), st.spec.clone(), st.password.clone()),
+            None => return,
+        };
+        let slot = self.ivars().loaded.clone();
+        thread::spawn(move || {
+            let result = match &snapshot {
+                None => spec.browse(&password),
+                Some(id) => spec.list_snapshot(&password, id).map(|e| (vec![], e)),
+            };
+            slot.lock().unwrap().push(Loaded {
+                job,
+                snapshot,
+                result,
+            });
+        });
+        let loading = &self.ivars().loading;
+        loading.set(loading.get() + 1);
+        if loading.get() > 1 {
+            return; // the timer runs already
+        }
+        // SAFETY: `pollLoaded:` is implemented above and takes the timer.
+        unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                0.15,
+                self.target(),
+                sel!(pollLoaded:),
+                None,
+                true,
+            )
+        };
+    }
+
+    /// Puts what the background thread read into the Restore tab.
+    fn show_loaded(&self, l: Loaded) -> Result<()> {
+        // Another job (or another snapshot) was selected meanwhile.
+        let current = self
+            .ivars()
+            .restore
+            .borrow()
+            .as_ref()
+            .is_some_and(|st| st.job == l.job);
+        if !current {
+            return Ok(());
+        }
+        let (snaps, entries) = match l.result {
+            Ok(r) => r,
+            Err(e) => {
+                let state = self.ivars().restore.borrow_mut().take();
+                if let Some(job) = self.selected_job() {
+                    self.reset_restore_tab(&job);
+                    if e.is::<WrongPassword>()
+                        && state.is_some()
+                        && let Some(bare) = &job.repo
+                    {
+                        let account = spec_key(bare);
+                        let mut s = self.ivars().shared.status.lock().unwrap();
+                        s.bad_passwords.insert(account);
+                        drop(s);
+                        // Asks for the right one.
+                        return self.load_restore();
+                    }
+                }
+                return Err(e);
+            }
+        };
+        let main = self.ivars().main.borrow();
+        let Some(ui) = main.as_ref() else {
+            return Ok(());
+        };
+        match &l.snapshot {
+            Some(id) => {
+                if ui.restore.selected_snapshot().as_ref() != Some(id) {
+                    return Ok(());
+                }
+            }
+            None if snaps.is_empty() => {
+                ui.restore.show_message(
+                    t("В этом бэкапе ещё нет ни одного снапшота. Запустите задание на вкладке «Обзор»."),
+                    false,
+                    true,
+                );
+                drop(main);
+                *self.ivars().restore.borrow_mut() = None;
+                return Ok(());
+            }
+            None => {
+                let labels: Vec<String> = snaps.iter().map(snapshot_label).collect();
+                let ids: Vec<String> = snaps.iter().map(|s| s.id.to_string()).collect();
+                ui.restore.set_snapshots(&labels, ids);
+            }
+        }
+        ui.restore.set_tree(Tree::build(entries));
         Ok(())
     }
 
@@ -2026,7 +2294,10 @@ impl Delegate {
             spec.restore_items(&password, &snap_id, &items, &dest, Some(rep.clone()))?;
             rep.line(&format!("Restored {what} to {}", dest.display()));
             shared.status.lock().unwrap().reveal = Some(dest.clone());
-            Ok(tr!("Восстановлено ({}) в {}", what, dest.display()))
+            Ok((
+                Level::Ok,
+                tr!("Восстановлено ({}) в {}", what, dest.display()),
+            ))
         });
         Ok(())
     }
@@ -2037,15 +2308,15 @@ impl Delegate {
         &self,
         activity: Activity,
         job: Option<String>,
-        work: impl FnOnce(Arc<dyn Reporter>, &Cancel) -> Result<String> + Send + 'static,
+        work: impl FnOnce(Arc<dyn Reporter>, &Cancel) -> Result<(Level, String)> + Send + 'static,
     ) {
         let shared = self.ivars().shared.clone();
-        shared.cancel.reset();
         {
             let mut s = shared.status.lock().unwrap();
             if s.running.is_some() {
                 return;
             }
+            shared.cancel.reset();
             s.running = Some((activity, job.clone()));
             s.started = Some(std::time::Instant::now());
             s.progress = None;
@@ -2059,7 +2330,13 @@ impl Delegate {
             let rep: Arc<dyn Reporter> = Arc::new(AppReporter {
                 shared: shared.clone(),
             });
+            crate::state::rotate_log();
             rep.line(&format!("=== {activity:?} «{name}» started"));
+            if activity != Activity::Restore
+                && let Some(id) = &job
+            {
+                History::mark_running(id);
+            }
             // Keep the Mac awake while the job runs (the display may still sleep,
             // the screen may be locked). Released when the job ends.
             let info = NSProcessInfo::processInfo();
@@ -2069,42 +2346,55 @@ impl Delegate {
                     &NSString::from_str(t("iBindle: идёт бэкап")),
                 )
             });
-            let result = work(rep.clone(), &shared.cancel);
+            // A bug that panics must end this run, not leave the app "running"
+            // until it is restarted.
+            let result = catch_unwind(AssertUnwindSafe(|| work(rep.clone(), &shared.cancel)))
+                .unwrap_or_else(|p| {
+                    let what = p
+                        .downcast_ref::<String>()
+                        .map(String::as_str)
+                        .or_else(|| p.downcast_ref::<&str>().copied())
+                        .unwrap_or("?");
+                    Err(anyhow!("internal error: {what}"))
+                });
             if let Some(token) = activity_token {
                 // SAFETY: the token is the one returned by beginActivity above.
                 unsafe { info.endActivity(&token) };
             }
-            let ok = result.is_ok();
-            let summary = match result {
-                Ok(s) => s,
+            let (level, summary) = match result {
+                Ok(done) => done,
                 Err(e)
                     if e.downcast_ref::<ibindle_core::util::AlreadyRunning>()
                         .is_some() =>
                 {
                     rep.line(&format!("{e:#}"));
-                    t("уже выполняется в другом месте (например, в Терминале)").to_string()
+                    let text = t("уже выполняется в другом месте (например, в Терминале)");
+                    (Level::Failed, text.to_string())
                 }
                 Err(e) => {
                     rep.line(&format!("error: {e:#}"));
-                    let mut m = tr!("ошибка: {}", e);
-                    if m.chars().count() > 90 {
-                        m = m.chars().take(90).collect::<String>() + "…";
+                    // The whole chain: the reason comes last.
+                    let mut m = tr!("ошибка: {}", format!("{:#}", e));
+                    if m.chars().count() > 300 {
+                        m = m.chars().take(300).collect::<String>() + "…";
                     }
-                    m
+                    (Level::Failed, m)
                 }
             };
             rep.line(&format!("=== {activity:?} «{name}» finished: {summary}"));
             if activity != Activity::Restore
                 && let Some(id) = &job
             {
-                History::record(id, ok, &summary);
-                crate::prefs::job_finished(&name, ok, &summary);
+                History::record(id, level, &summary);
+                crate::prefs::job_finished(&name, level, &summary);
+                shared.refresh_dest_info();
             }
             let mut s = shared.status.lock().unwrap();
             s.running = None;
             s.started = None;
             s.progress = None;
             s.stop_requests = 0;
+            s.changed = true;
         });
         self.refresh();
     }
@@ -2185,6 +2475,7 @@ fn install_main_menu(mtm: MainThreadMarker, delegate: &AnyObject) {
         mtm,
         t("Окно"),
         &[
+            (t("Главное окно"), sel!(openMain:), "0", true),
             (t("Закрыть окно"), sel!(performClose:), "w", false),
             (t("Свернуть"), sel!(performMiniaturize:), "m", false),
         ],
@@ -2213,45 +2504,58 @@ fn open_path(p: &Path) {
 /// The result of a mirror run, about the whole copy (not only this run):
 /// "зеркало актуально: 2 042 файла · за этот запуск скопировано 24, …" or
 /// "в зеркале 1 050 из 2 042 файлов · осталось 992 файла, 30 GB · …".
-fn mirror_summary(o: &ibindle_core::mirror::MirrorOutcome) -> String {
+fn mirror_summary(o: &ibindle_core::mirror::MirrorOutcome) -> (Level, String) {
     use crate::i18n::n_files;
-    let skipped = if o.problems.is_empty() {
+    let mut skipped = if o.problems.is_empty() {
         String::new()
     } else {
         tr!(", пропущено {}", o.problems.len())
     };
-    if o.not_copied == 0 {
-        return tr!(
+    if !o.failed.is_empty() {
+        skipped.push_str(&tr!(", ошибок {}", o.failed.len()));
+    }
+    let level = if o.stopped {
+        Level::Stopped
+    } else if !o.failed.is_empty() {
+        Level::Failed
+    } else {
+        Level::Ok
+    };
+    let text = if o.not_copied == 0 && !o.stopped {
+        tr!(
             "зеркало актуально: {} · за этот запуск скопировано {}, в архив {}, удалено {}{}",
             n_files(o.source_files),
             o.copied,
             o.archived,
             o.deleted,
             skipped
-        );
-    }
-    tr!(
-        "в зеркале {} из {} · осталось {}, {} · за этот запуск скопировано {}{}{}",
-        o.source_files.saturating_sub(o.not_copied),
-        n_files(o.source_files),
-        n_files(o.not_copied),
-        ibindle_core::util::human(o.not_copied_bytes),
-        o.copied,
-        skipped,
-        if o.stopped {
-            t(" (остановлено)")
-        } else {
-            ""
-        }
-    )
+        )
+    } else {
+        tr!(
+            "в зеркале {} из {} · осталось {}, {} · за этот запуск скопировано {}{}{}",
+            o.source_files.saturating_sub(o.not_copied),
+            n_files(o.source_files),
+            n_files(o.not_copied),
+            crate::i18n::size(o.not_copied_bytes),
+            o.copied,
+            skipped,
+            if o.stopped {
+                t(" (остановлено)")
+            } else {
+                ""
+            }
+        )
+    };
+    (level, text)
 }
 
 /// "Расписание: каждый день в 03:00 · следующий запуск завтра в 03:00".
-fn schedule_text(job: &JobCfg) -> String {
+fn schedule_text(job: &JobCfg, hist: &History) -> String {
     let what = job.schedule.text();
     let tz = ibindle_core::jiff::tz::TimeZone::system();
-    let last = History::load().jobs.get(&job.id).map(|r| r.finished_unix);
-    match job.schedule.next_run(job.schedule_since, last, &tz) {
+    let now = ibindle_core::jiff::Timestamp::now();
+    let last = hist.last_finished(&job.id);
+    match job.schedule.next_run(job.schedule_since, last, now, &tz) {
         Some(at) if job.configured() => tr!(
             "Расписание: {} · следующий запуск {}",
             what,
@@ -2270,7 +2574,7 @@ fn relaunch() {
     let _ = std::process::Command::new("/bin/sh")
         .args([
             "-c",
-            "while kill -0 \"$0\" 2>/dev/null; do sleep 0.2; done; /usr/bin/open \"$1\"",
+            "while kill -0 \"$0\" 2>/dev/null; do sleep 0.2; done; /usr/bin/open \"$1\" --args --show",
             &pid,
             &bundle,
         ])
@@ -2278,6 +2582,8 @@ fn relaunch() {
 }
 
 pub fn run() {
+    // SAFETY: the first thing the app does; there are no other threads yet.
+    unsafe { ibindle_core::ssh::init() };
     let mtm = MainThreadMarker::new().expect("must start on the main thread");
     let app = NSApplication::sharedApplication(mtm);
     // One app instance per user: a second one would share journals and status.
@@ -2368,8 +2674,9 @@ fn dest_text(job: &JobCfg) -> String {
 }
 
 /// One line about a finished backup, for the menu and the job list.
-fn backup_summary(o: &ibindle_core::BackupOutcome) -> String {
-    if o.complete {
+fn backup_summary(o: &ibindle_core::BackupOutcome, stopped: bool) -> (Level, String) {
+    use crate::i18n::n_files;
+    let mut text = if o.complete {
         t("завершён").to_string()
     } else if o.failed > 0 {
         let mut s = tr!(
@@ -2377,26 +2684,31 @@ fn backup_summary(o: &ibindle_core::BackupOutcome) -> String {
             o.failed
         );
         if o.remaining_files > 0 {
-            s.push_str(&tr!(
-                "; ещё осталось {}",
-                crate::i18n::n_files(o.remaining_files)
-            ));
+            s.push_str(&tr!("; ещё осталось {}", n_files(o.remaining_files)));
         }
         s
     } else if o.remaining_files > 0 {
-        tr!(
-            "сохранён частично, осталось {}",
-            crate::i18n::n_files(o.remaining_files)
-        )
+        tr!("сохранён частично, осталось {}", n_files(o.remaining_files))
     } else {
         t("сохранён частично (остановлено)").to_string()
+    };
+    if o.unreadable > 0 {
+        text.push_str(&tr!(
+            "; не удалось прочитать: {} (подробности в журнале)",
+            o.unreadable
+        ));
     }
-}
-
-/// True if opening a repository failed because of the password.
-fn is_wrong_password(e: &anyhow::Error) -> bool {
-    let text = format!("{e:#}").to_lowercase();
-    text.contains("credentials") || text.contains("password")
+    if o.forgotten > 0 {
+        text.push_str(&tr!("; удалено старых снапшотов: {}", o.forgotten));
+    }
+    let level = if stopped && !o.complete {
+        Level::Stopped
+    } else if o.failed > 0 || o.unreadable > 0 {
+        Level::Failed
+    } else {
+        Level::Ok
+    };
+    (level, text)
 }
 
 /// One line describing a snapshot, in the interface language.

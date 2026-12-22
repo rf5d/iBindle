@@ -498,4 +498,63 @@ pub const EN: &[(&str, &str)] = &[
         "в зеркале {} из {} · осталось {}, {} · за этот запуск скопировано {}{}{}",
         "{} of {} in the copy · {} to go, {} · this run: {} copied{}{}",
     ),
+    (
+        "прервано: приложение закрылось во время работы",
+        "interrupted: the app was closed while it was running",
+    ),
+    ("Удалять старые снапшоты?", "Delete old snapshots?"),
+    (
+        "После каждого полного бэкапа iBindle будет удалять снапшоты этой папки, которые не попадают под выбранное правило. Вернуть их будет нельзя. Последний снапшот остаётся всегда.",
+        "After each complete backup iBindle will delete the snapshots of this folder that the chosen rule does not keep. They cannot be brought back. The newest snapshot always stays.",
+    ),
+    ("Удалять по правилу", "Delete by the Rule"),
+    (
+        "папка бэкапа недоступна (диск не подключён?): {}",
+        "the backup folder is not available (disk not connected?): {}",
+    ),
+    (
+        "папка зеркала недоступна (диск не подключён?): {}",
+        "the mirror folder is not available (disk not connected?): {}",
+    ),
+    (
+        "нет пароля от бэкапа: запустите задание вручную, чтобы ввести его",
+        "no password for the backup: run the job by hand to enter it",
+    ),
+    (
+        "пароль от бэкапа не подошёл: запустите задание вручную, чтобы ввести новый",
+        "the backup password is wrong: run the job by hand to enter a new one",
+    ),
+    (
+        "не выбрано, что делать с удалёнными файлами: запустите задание вручную",
+        "not decided what to do with deleted files: run the job by hand",
+    ),
+    ("Открываю бэкап…", "Opening the backup…"),
+    (
+        "; не удалось прочитать: {} (подробности в журнале)",
+        "; could not be read: {} (see the log)",
+    ),
+    (
+        "; удалено старых снапшотов: {}",
+        "; old snapshots deleted: {}",
+    ),
+    ("все", "all"),
+    ("за месяц: по одному в день", "for a month: one a day"),
+    (
+        "за год: 30 дней, 8 недель, 12 месяцев",
+        "for a year: 30 days, 8 weeks, 12 months",
+    ),
+    (
+        "за 5 лет: 30 дней, 12 месяцев, 5 лет",
+        "for 5 years: 30 days, 12 months, 5 years",
+    ),
+    ("Хранить снапшоты:", "Keep snapshots:"),
+    (
+        "Укажите полный путь к папке: он начинается с «/».",
+        "Enter the full path of the folder: it starts with “/”.",
+    ),
+    ("Главное окно", "Main Window"),
+    (
+        " · докачиваются начатые файлы",
+        " · finishing the downloads already begun",
+    ),
 ];

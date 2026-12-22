@@ -72,12 +72,17 @@ pub fn status_icon(mtm: MainThreadMarker, symbol: &str) -> Retained<NSImageView>
     v
 }
 
-// NSSymbolRotateEffect lives in the Symbols framework (macOS 14+).
-#[link(name = "Symbols", kind = "framework")]
-unsafe extern "C" {}
-
 /// Spins an SF Symbol image view continuously (macOS 15+; elsewhere nothing).
 pub fn spin(v: &NSImageView) {
+    // The effect classes live in the Symbols framework, which macOS 13 does
+    // not have: linked normally, it would keep the app from starting there.
+    let path = NSString::from_str("/System/Library/Frameworks/Symbols.framework");
+    // SAFETY: a system framework; loading it runs no code of its own.
+    let loaded =
+        objc2_foundation::NSBundle::bundleWithPath(&path).is_some_and(|b| unsafe { b.load() });
+    if !loaded {
+        return;
+    }
     let (Some(effect_class), Some(options_class)) = (
         objc2::runtime::AnyClass::get(c"NSSymbolRotateEffect"),
         objc2::runtime::AnyClass::get(c"NSSymbolEffectOptions"),
@@ -442,12 +447,12 @@ fn build_overview(mtm: MainThreadMarker, target: &AnyObject) -> (Retained<NSView
 
     // "Последний запуск"
     let last_icon = status_icon(mtm, "");
-    let last = label(mtm, "");
-    last.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-    last.setContentCompressionResistancePriority_forOrientation(
-        250.0,
-        NSLayoutConstraintOrientation::Horizontal,
-    );
+    // Shown in full: the result of a mirror takes two lines.
+    let last = NSTextField::wrappingLabelWithString(&NSString::from_str(""), mtm);
+    last.setPreferredMaxLayoutWidth(560.0);
+    last.widthAnchor()
+        .constraintLessThanOrEqualToConstant(560.0)
+        .setActive(true);
     let last_row = stack(mtm, false, &[&last_icon, &last], 6.0);
     let last_section = stack(
         mtm,

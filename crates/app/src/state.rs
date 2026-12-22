@@ -3,15 +3,16 @@
 //! worker thread and the menu, and the reporter that feeds it.
 
 use crate::i18n::t;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
-use ibindle_core::util::state_dir;
-use ibindle_core::{Cancel, Phase, Progress, RepoSpec, Reporter};
+use ibindle_core::mirror::LastRun;
+use ibindle_core::util::{state_dir, write_atomic};
+use ibindle_core::{Cancel, Phase, Progress, RepoSpec, Reporter, Retention};
 use serde::{Deserialize, Serialize};
 
 pub const KEYCHAIN_SERVICE: &str = "iBindle";
@@ -50,6 +51,9 @@ pub struct JobCfg {
     /// scheduled time after it, not right away.
     #[serde(default)]
     pub schedule_since: i64,
+    /// Snapshots: which old ones to keep. None: all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention: Option<Retention>,
 }
 
 impl JobCfg {
@@ -63,6 +67,7 @@ impl JobCfg {
             mirror: None,
             schedule: Default::default(),
             schedule_since: 0,
+            retention: None,
         }
     }
 
@@ -84,8 +89,8 @@ impl JobCfg {
             JobKind::Snapshots => self
                 .repo
                 .as_ref()
-                .filter(|r| !r.location.contains(':'))
-                .map(|r| PathBuf::from(&r.location)),
+                .and_then(|r| r.local_path())
+                .map(PathBuf::from),
             JobKind::Mirror => self.mirror.clone(),
         }
     }
@@ -144,18 +149,72 @@ pub fn log_path() -> Result<PathBuf> {
     Ok(ibindle_core::util::home()?.join("Library/Logs/iBindle.log"))
 }
 
+/// A parsed file, re-read only when the file on disk changes (the window asks
+/// for the settings every second, and the user may edit them by hand).
+struct Cached<T>(Option<(FileStamp, T)>);
+
+/// Modification time, size and inode (each save makes a new file).
+type FileStamp = (std::time::SystemTime, u64, u64);
+
+fn stamp(p: &std::path::Path) -> Option<FileStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::metadata(p).ok()?;
+    Some((m.modified().ok()?, m.len(), m.ino()))
+}
+
+impl<T: Clone> Cached<T> {
+    fn get(&mut self, p: &std::path::Path, read: impl FnOnce() -> Result<T>) -> Result<T> {
+        let now = stamp(p);
+        if let (Some((then, v)), Some(now)) = (&self.0, &now)
+            && then == now
+        {
+            return Ok(v.clone());
+        }
+        let v = read()?;
+        self.0 = now.map(|s| (s, v.clone()));
+        Ok(v)
+    }
+}
+
 impl AppConfig {
     pub fn load() -> Result<Self> {
+        static CACHE: Mutex<Cached<AppConfig>> = Mutex::new(Cached(None));
+        let p = config_path()?;
+        CACHE.lock().unwrap().get(&p, Self::read)
+    }
+
+    fn read() -> Result<Self> {
         let p = config_path()?;
         let mut cfg: AppConfig = match fs::read_to_string(&p) {
             Ok(s) => serde_json::from_str(&s).with_context(|| format!("parse {}", p.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
         };
-        if cfg.migrate_legacy() {
+        let migrated = cfg.migrate_legacy();
+        if cfg.hide_url_passwords()? || migrated {
             cfg.save()?;
         }
         Ok(cfg)
+    }
+
+    /// Before v0.5 the password in a REST server's address was saved in
+    /// config.json. Moves it to the Keychain. Returns true if anything changed.
+    fn hide_url_passwords(&mut self) -> Result<bool> {
+        let mut changed = false;
+        for repo in self.jobs.iter_mut().filter_map(|j| j.repo.as_mut()) {
+            if repo.split_url_password().is_none() {
+                continue;
+            }
+            // The repository's own password is filed under the address too.
+            let password = keychain_get(&spec_key(repo));
+            let bare = store_secrets(repo)?;
+            if let Some(p) = password {
+                keychain_set(&spec_key(&bare), &p)?;
+            }
+            *repo = bare;
+            changed = true;
+        }
+        Ok(changed)
     }
 
     /// Turns a v0.3 config (one backup + one mirror) into jobs. Returns true
@@ -189,9 +248,7 @@ impl AppConfig {
 
     pub fn save(&self) -> Result<()> {
         let p = config_path()?;
-        fs::create_dir_all(p.parent().unwrap())?;
-        fs::write(&p, serde_json::to_string_pretty(self)?)?;
-        Ok(())
+        write_atomic(&p, serde_json::to_string_pretty(self)?.as_bytes())
     }
 
     pub fn job(&self, id: &str) -> Option<&JobCfg> {
@@ -205,6 +262,19 @@ impl AppConfig {
 
 /// Backend options that are secrets: kept in the Keychain, never in config.json.
 pub const SECRET_KEYS: &[&str] = &["secret_access_key", "password", "key_passphrase"];
+/// Keychain name of the password from a "rest:https://user:password@…" address.
+const URL_PASSWORD: &str = "url_password";
+
+/// The same storage without its secrets.
+pub fn without_secrets(full: &RepoSpec) -> RepoSpec {
+    let mut bare = full.clone();
+    bare.options
+        .retain(|k, _| !SECRET_KEYS.contains(&k.as_str()));
+    if let Some((location, _)) = bare.split_url_password() {
+        bare.location = location;
+    }
+    bare
+}
 
 /// Identifies one storage location (without secrets): used as Keychain account.
 pub fn spec_key(spec: &RepoSpec) -> String {
@@ -270,10 +340,11 @@ pub fn keychain_set(account: &str, secret: &str) -> Result<()> {
 
 /// Moves secret options into the Keychain; returns the spec without them.
 pub fn store_secrets(full: &RepoSpec) -> Result<RepoSpec> {
-    let mut bare = full.clone();
-    bare.options
-        .retain(|k, _| !SECRET_KEYS.contains(&k.as_str()));
+    let bare = without_secrets(full);
     let key = spec_key(&bare);
+    if let Some((_, password)) = full.split_url_password() {
+        keychain_set(&format!("{key}#{URL_PASSWORD}"), &password)?;
+    }
     for k in SECRET_KEYS {
         if let Some(v) = full.options.get(*k) {
             keychain_set(&format!("{key}#{k}"), v)?;
@@ -290,6 +361,12 @@ pub fn load_secrets(bare: &RepoSpec) -> RepoSpec {
         if let Some(v) = keychain_get(&format!("{key}#{k}")) {
             full.options.insert((*k).to_string(), v);
         }
+    }
+    if bare.location.contains("://")
+        && bare.location.contains('@')
+        && let Some(v) = keychain_get(&format!("{key}#{URL_PASSWORD}"))
+    {
+        full = full.with_url_password(&v);
     }
     full
 }
@@ -311,10 +388,38 @@ pub struct Status {
     pub progress: Option<Progress>,
     /// When the running activity started: the UI shows the time elapsed.
     pub started: Option<std::time::Instant>,
-    pub last_line: String,
     pub stop_requests: u8,
     /// Set by a finished restore: the UI shows it in Finder.
     pub reveal: Option<PathBuf>,
+    /// Queued by the schedule: must start without asking anything.
+    pub unattended: HashSet<String>,
+    /// Something finished: refresh the menu now, not at the next slow tick.
+    pub changed: bool,
+    /// Repository passwords (Keychain accounts) that turned out to be wrong.
+    pub bad_passwords: HashSet<String>,
+    /// What the destinations say about their last run, by job id.
+    pub dest_info: HashMap<String, DestInfo>,
+    /// The destinations are being asked right now.
+    pub dest_loading: bool,
+}
+
+/// Read from the destination itself: runs started in Terminal, or from
+/// another Mac, are not in this app's history.
+#[derive(Clone, Debug)]
+pub enum DestInfo {
+    Mirror(LastRun),
+    Snapshot(i64),
+}
+
+impl DestInfo {
+    fn read(job: &JobCfg) -> Option<DestInfo> {
+        match job.kind {
+            JobKind::Snapshots => local_snapshot_time(job.repo.as_ref()?).map(DestInfo::Snapshot),
+            JobKind::Mirror => {
+                ibindle_core::mirror::load_last_run(job.mirror.as_deref()?).map(DestInfo::Mirror)
+            }
+        }
+    }
 }
 
 impl Status {
@@ -340,6 +445,21 @@ pub struct RunRecord {
     pub finished_unix: i64,
     pub ok: bool,
     pub text: String,
+    /// Stopped by the user.
+    #[serde(default)]
+    pub stopped: bool,
+    /// The app was closed in the middle. Does not count as a scheduled run.
+    #[serde(default)]
+    pub interrupted: bool,
+}
+
+/// How a run ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Ok,
+    Stopped,
+    /// An error, or some files were not saved.
+    Failed,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -347,6 +467,10 @@ pub struct History {
     /// Last run of each job, by job id.
     #[serde(default)]
     pub jobs: HashMap<String, RunRecord>,
+    /// The job running now: still there at the next launch if the app was
+    /// closed (or the Mac switched off) in the middle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    running: Option<String>,
     // v0.3 records, moved into `jobs` by migrate_legacy.
     #[serde(default, skip_serializing)]
     backup: Option<RunRecord>,
@@ -360,38 +484,85 @@ impl History {
     }
 
     pub fn load() -> History {
-        Self::path()
-            .ok()
-            .and_then(|p| fs::read_to_string(p).ok())
-            .and_then(|s| serde_json::from_str(&s).ok())
+        static CACHE: Mutex<Cached<History>> = Mutex::new(Cached(None));
+        let Ok(p) = Self::path() else {
+            return History::default();
+        };
+        CACHE
+            .lock()
+            .unwrap()
+            .get(&p, || Ok(serde_json::from_str(&fs::read_to_string(&p)?)?))
             .unwrap_or_default()
     }
 
     fn save(&self) {
         if let Ok(p) = Self::path() {
-            let _ = fs::create_dir_all(p.parent().unwrap());
-            let _ = fs::write(p, serde_json::to_string_pretty(self).unwrap_or_default());
+            let _ = write_atomic(
+                &p,
+                serde_json::to_string_pretty(self)
+                    .unwrap_or_default()
+                    .as_bytes(),
+            );
         }
     }
 
-    pub fn record(job: &str, ok: bool, text: &str) {
+    /// Reads, changes and saves the history (used from two threads).
+    fn update(change: impl FnOnce(&mut History)) {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut h = Self::load();
-        h.jobs.insert(
-            job.to_string(),
-            RunRecord {
-                finished_unix: unix_now(),
-                ok,
-                text: text.to_string(),
-            },
-        );
+        change(&mut h);
         h.save();
     }
 
-    pub fn forget(job: &str) {
-        let mut h = Self::load();
-        if h.jobs.remove(job).is_some() {
-            h.save();
+    pub fn record(job: &str, level: Level, text: &str) {
+        let rec = RunRecord {
+            finished_unix: unix_now(),
+            ok: level != Level::Failed,
+            text: text.to_string(),
+            stopped: level == Level::Stopped,
+            interrupted: false,
+        };
+        Self::update(|h| {
+            h.running = None;
+            h.jobs.insert(job.to_string(), rec);
+        });
+    }
+
+    pub fn mark_running(job: &str) {
+        Self::update(|h| h.running = Some(job.to_string()));
+    }
+
+    /// At launch: a job still marked as running was cut short.
+    pub fn note_interrupted() {
+        if Self::load().running.is_none() {
+            return;
         }
+        Self::update(|h| {
+            let Some(job) = h.running.take() else { return };
+            let rec = RunRecord {
+                finished_unix: unix_now(),
+                ok: false,
+                text: t("прервано: приложение закрылось во время работы").into(),
+                stopped: false,
+                interrupted: true,
+            };
+            h.jobs.insert(job, rec);
+        });
+    }
+
+    /// When the job last finished, for its schedule.
+    pub fn last_finished(&self, job: &str) -> Option<i64> {
+        self.jobs
+            .get(job)
+            .filter(|r| !r.interrupted)
+            .map(|r| r.finished_unix)
+    }
+
+    pub fn forget(job: &str) {
+        Self::update(|h| {
+            h.jobs.remove(job);
+        });
     }
 
     fn migrate_legacy(backup_id: Option<&str>, mirror_id: Option<&str>) {
@@ -434,10 +605,7 @@ pub fn when(unix: i64) -> String {
 
 /// Time of the newest snapshot file of a local-folder repository.
 fn local_snapshot_time(spec: &RepoSpec) -> Option<i64> {
-    if spec.location.contains(':') {
-        return None;
-    }
-    fs::read_dir(PathBuf::from(&spec.location).join("snapshots"))
+    fs::read_dir(spec.local_path()?.join("snapshots"))
         .ok()?
         .flatten()
         .filter_map(|e| e.metadata().ok()?.modified().ok())
@@ -451,51 +619,43 @@ pub type Line = (String, &'static str);
 
 const OK: &str = "checkmark.circle";
 const WARN: &str = "exclamationmark.triangle";
+const STOPPED: &str = "pause.circle";
 
-/// Last result of a job when idle: "сегодня в 15:04 — завершён".
-pub fn idle_line(job: &JobCfg, h: &History) -> Line {
+/// Last result of a job when idle: "сегодня в 15:04 — завершён". `dest` is what
+/// the destination knows; the newer of the two is shown.
+pub fn idle_line(job: &JobCfg, h: &History, dest: Option<&DestInfo>) -> Line {
     if !job.configured() {
         return (t("не настроено").into(), "gearshape");
     }
     let rec = h.jobs.get(&job.id);
-    match job.kind {
-        JobKind::Snapshots => {
-            let snap = job.repo.as_ref().and_then(local_snapshot_time);
-            match (rec, snap) {
-                (Some(r), s) if s.is_none_or(|s| r.finished_unix + 120 >= s) => (
-                    format!("{} — {}", when(r.finished_unix), r.text),
-                    if r.ok { OK } else { WARN },
-                ),
-                (_, Some(s)) => (tr!("последний снапшот {}", when(s)), OK),
-                _ => (t("ещё не запускалось").into(), "clock"),
-            }
-        }
-        JobKind::Mirror => {
-            let last = job
-                .mirror
-                .as_deref()
-                .and_then(ibindle_core::mirror::load_last_run);
-            match (rec, last) {
-                (Some(r), l)
-                    if l.as_ref()
-                        .is_none_or(|l| r.finished_unix + 120 >= l.finished_unix) =>
-                {
-                    (
-                        format!("{} — {}", when(r.finished_unix), r.text),
-                        if r.ok { OK } else { WARN },
-                    )
-                }
-                (_, Some(l)) => (
-                    format!("{} — {}", when(l.finished_unix), mirror_summary(&l)),
-                    if l.failed > 0 || l.stopped { WARN } else { OK },
-                ),
-                _ => (t("ещё не запускалось").into(), "clock"),
-            }
-        }
+    let dest_time = match dest {
+        Some(DestInfo::Mirror(l)) => Some(l.finished_unix),
+        Some(DestInfo::Snapshot(s)) => Some(*s),
+        None => None,
+    };
+    match (rec, dest) {
+        (Some(r), _) if dest_time.is_none_or(|d| r.finished_unix + 120 >= d) => (
+            format!("{} — {}", when(r.finished_unix), r.text),
+            match r {
+                r if r.stopped => STOPPED,
+                r if r.ok => OK,
+                _ => WARN,
+            },
+        ),
+        (_, Some(DestInfo::Snapshot(s))) => (tr!("последний снапшот {}", when(*s)), OK),
+        (_, Some(DestInfo::Mirror(l))) => (
+            format!("{} — {}", when(l.finished_unix), mirror_summary(l)),
+            match l {
+                l if l.failed > 0 => WARN,
+                l if l.stopped => STOPPED,
+                _ => OK,
+            },
+        ),
+        _ => (t("ещё не запускалось").into(), "clock"),
     }
 }
 
-pub fn mirror_summary(l: &ibindle_core::mirror::LastRun) -> String {
+fn mirror_summary(l: &LastRun) -> String {
     let mut s = tr!("скопировано {}, в архив {}", l.copied, l.archived);
     if l.deleted > 0 {
         s.push_str(&tr!(", удалено {}", l.deleted));
@@ -522,6 +682,31 @@ pub struct Live {
 }
 
 impl Shared {
+    /// Asks the destinations about their last runs, in the background: a
+    /// sleeping disk or an unreachable server must not freeze the window.
+    pub fn refresh_dest_info(&self) {
+        {
+            let mut s = self.status.lock().unwrap();
+            if s.dest_loading {
+                return;
+            }
+            s.dest_loading = true;
+        }
+        let status = self.status.clone();
+        std::thread::spawn(move || {
+            let info = AppConfig::load()
+                .unwrap_or_default()
+                .jobs
+                .iter()
+                .filter_map(|j| Some((j.id.clone(), DestInfo::read(j)?)))
+                .collect();
+            let mut s = status.lock().unwrap();
+            s.dest_info = info;
+            s.dest_loading = false;
+            s.changed = true;
+        });
+    }
+
     /// What the worker is doing right now, if anything.
     pub fn live(&self) -> Option<Live> {
         let s = self.status.lock().unwrap();
@@ -563,8 +748,8 @@ impl Shared {
         if p.total_files == 0 && p.total_bytes > 0 {
             details = tr!(
                 "{} из {}",
-                ibindle_core::util::human(p.done_bytes),
-                ibindle_core::util::human(p.total_bytes)
+                crate::i18n::size(p.done_bytes),
+                crate::i18n::size(p.total_bytes)
             );
             fraction = Some(p.done_bytes as f64 / p.total_bytes as f64);
         } else if p.total_files > 0 {
@@ -576,7 +761,13 @@ impl Shared {
         {
             details.push_str(&tr!(" · прошло {}", elapsed(t0.elapsed())));
         }
-        if let Some(eta) = p.eta
+        if s.stop_requests > 0 {
+            // The forecast is for the whole job; what is awaited now is only
+            // the downloads already begun.
+            if matches!(p.phase, Phase::Copying | Phase::Downloading) {
+                details.push_str(t(" · докачиваются начатые файлы"));
+            }
+        } else if let Some(eta) = p.eta
             && !details.is_empty()
         {
             details.push_str(&tr!(" · осталось ≈ {}", duration_ru(eta)));
@@ -610,7 +801,8 @@ impl Shared {
         if let Some(n) = queued {
             return (tr!("в очереди ({})", n + 1), "hourglass");
         }
-        idle_line(job, h)
+        let s = self.status.lock().unwrap();
+        idle_line(job, h, s.dest_info.get(&job.id))
     }
 
     /// Short text next to the menu bar icon.
@@ -630,6 +822,18 @@ pub struct AppReporter {
     pub shared: Shared,
 }
 
+/// The log starts over at this size; the previous one is kept next to it.
+const MAX_LOG: u64 = 5 * 1024 * 1024;
+
+/// Called when a job starts.
+pub fn rotate_log() {
+    if let Ok(p) = log_path()
+        && fs::metadata(&p).is_ok_and(|m| m.len() > MAX_LOG)
+    {
+        let _ = fs::rename(&p, p.with_extension("old.log"));
+    }
+}
+
 impl Reporter for AppReporter {
     fn line(&self, msg: &str) {
         if let Ok(p) = log_path()
@@ -640,7 +844,6 @@ impl Reporter for AppReporter {
                 let _ = writeln!(f, "{now}  {l}");
             }
         }
-        self.shared.status.lock().unwrap().last_line = msg.lines().last().unwrap_or("").to_string();
     }
 
     fn progress(&self, p: &Progress) {
